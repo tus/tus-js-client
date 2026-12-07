@@ -6,14 +6,20 @@ import type { FileSource } from '../../options.js'
  * stream. It will wait until enough data is available to satisfy
  * the size requirement before resolving.
  * Only if the stream ends, the function may resolve with a buffer
- * smaller than the size argument.
+ * smaller than the size argument, or an empty buffer if no data is left.
  * Note that we rely on the stream behaving as Node.js documents:
  * https://nodejs.org/api/stream.html#readablereadsize
  */
 function readChunk(stream: Readable, size: number) {
   return new Promise<Buffer>((resolve, reject) => {
-    const onError = (err: Error) => {
+    const cleanup = () => {
+      stream.off('error', onError)
       stream.off('readable', onReadable)
+      stream.off('end', onEnd)
+    }
+
+    const onError = (err: Error) => {
+      cleanup()
       reject(err)
     }
 
@@ -22,15 +28,22 @@ function readChunk(stream: Readable, size: number) {
       const chunk = stream.read(size)
 
       if (chunk != null) {
-        stream.off('error', onError)
-        stream.off('readable', onReadable)
-
+        cleanup()
         resolve(chunk)
       }
     }
 
+    // If the stream ends without any further data (e.g. its length is an exact
+    // multiple of the chunk size), `read()` returns null on the last 'readable'
+    // event, so resolve with an empty buffer instead of waiting forever.
+    const onEnd = () => {
+      cleanup()
+      resolve(Buffer.alloc(0))
+    }
+
     stream.once('error', onError)
     stream.on('readable', onReadable)
+    stream.once('end', onEnd)
   })
 }
 
