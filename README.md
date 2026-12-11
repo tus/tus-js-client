@@ -11,6 +11,8 @@
 tus-js-client is a pure **JavaScript** client for the [tus resumable upload protocol](http://tus.io) and can be used inside **browsers**, **Node.js**, **Deno**, **Bun**,
 **React Native** and **Apache Cordova** applications.
 
+Building a web app and want a full file uploader with UI, previews, restrictions, and plugins? Try [Uppy](https://uppy.io/docs/tus/) (`@uppy/tus`), which wraps `tus-js-client`.
+
 **Protocol version:** 1.0.0
 
 This branch contains tus-js-client v4. If you are looking for the previous major release, after which [breaking changes](https://github.com/tus/tus-js-client/releases/tag/v4.0.0) have been introduced, please look at the [v3.1.3 tag](https://github.com/tus/tus-js-client/tree/v3.1.3).
