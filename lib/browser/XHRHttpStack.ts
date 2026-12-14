@@ -77,8 +77,8 @@ class XHRRequest implements HttpRequest {
         resolve(new XHRResponse(this._xhr))
       }
 
-      this._xhr.onerror = (err) => {
-        reject(err)
+      this._xhr.onerror = () => {
+        reject(new Error('XMLHttpRequest failed due to a network error'))
       }
 
       this._xhr.onabort = () => {
