@@ -111,7 +111,7 @@
     "@types/url-parse": "^1.4.11",
     "chokidar-cli": "^3.0.0",
     "into-stream": "^6.0.0",
-    "jasmine": "^5.1.0",
+    "jasmine": "^7.1.0",
     "jasmine-ajax": "^4.0.0",
     "jasmine-core": "^5.1.1",
     "karma": "^6.4.0",
