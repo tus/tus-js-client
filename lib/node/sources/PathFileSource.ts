@@ -46,6 +46,11 @@ export class PathFileSource implements FileSource {
     const offset = this._file.start ?? 0
     const sliceEnd = Math.min(end, this.size)
 
+    // Node file streams require an inclusive end at or after start.
+    if (sliceEnd <= start) {
+      return Promise.resolve({ value: Buffer.alloc(0), size: 0, done: start >= this.size })
+    }
+
     const stream: ReadStream & { size?: number } = createReadStream(this._path, {
       start: offset + start,
       // The `end` option for createReadStream is treated inclusively

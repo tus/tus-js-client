@@ -11,6 +11,7 @@ import { canStoreURLs, Upload } from 'tus-js-client'
 import { FileUrlStorage } from 'tus-js-client/node/FileUrlStorage'
 import { NodeHttpStack } from 'tus-js-client/node/NodeHttpStack'
 import { NodeStreamFileSource } from 'tus-js-client/node/sources/NodeStreamFileSource'
+import { getFileSourceFromPath } from '../../lib.esm/node/sources/PathFileSource.js'
 import { assertUrlStorage } from './helpers/assertUrlStorage.js'
 import { TestHttpStack, waitableFunction } from './helpers/utils.js'
 
@@ -143,6 +144,41 @@ describe('tus', () => {
     })
 
     describe('uploading from a file on disk', () => {
+      it('should return empty file slices without opening an invalid range', async () => {
+        const path = temp.path()
+        fs.writeFileSync(path, 'hello world')
+
+        try {
+          const source = await getFileSourceFromPath({ path })
+          for (const [start, end, done] of [
+            [3, 3, false],
+            [11, 18, true],
+          ]) {
+            const slice = await source.slice(start, end)
+            expect(slice.size).toBe(0)
+            expect(slice.done).toBe(done)
+            expect(slice.value.byteLength).toBe(0)
+          }
+        } finally {
+          fs.unlinkSync(path)
+        }
+      })
+
+      it('should return an empty file slice for an empty file', async () => {
+        const path = temp.path()
+        fs.writeFileSync(path, '')
+
+        try {
+          const source = await getFileSourceFromPath({ path })
+          const slice = await source.slice(0, 7)
+          expect(slice.size).toBe(0)
+          expect(slice.done).toBe(true)
+          expect(slice.value.byteLength).toBe(0)
+        } finally {
+          fs.unlinkSync(path)
+        }
+      })
+
       it('should accept fs.ReadStream', async () => {
         // Create a temporary file
         const path = temp.path()
@@ -173,6 +209,7 @@ describe('tus', () => {
           })
         } finally {
           file.destroy()
+          if (!file.closed) await once(file, 'close')
           fs.unlinkSync(path)
         }
       })
@@ -190,6 +227,7 @@ describe('tus', () => {
           })
         } finally {
           file.destroy()
+          if (!file.closed) await once(file, 'close')
           fs.unlinkSync(path)
         }
       })
