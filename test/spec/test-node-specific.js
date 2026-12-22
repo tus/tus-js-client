@@ -106,6 +106,63 @@ describe('tus', () => {
         await expectHelloWorldUpload(input, options)
       })
 
+      it('should finish a deferred-length stream upload whose size is a multiple of chunkSize', async () => {
+        const input = new stream.PassThrough()
+        const testStack = new TestHttpStack()
+        const options = {
+          httpStack: testStack,
+          endpoint: '/uploads',
+          chunkSize: 7,
+          uploadLengthDeferred: true,
+          onSuccess: waitableFunction('onSuccess'),
+        }
+
+        input.end('hello WORLD!!!')
+
+        const upload = new Upload(input, options)
+        upload.start()
+
+        let req = await testStack.nextRequest()
+        expect(req.method).toBe('POST')
+        expect(req.requestHeaders['Upload-Defer-Length']).toBe('1')
+        req.respondWith({
+          status: 201,
+          responseHeaders: {
+            Location: '/uploads/blargh',
+          },
+        })
+
+        for (const offset of [0, 7]) {
+          req = await testStack.nextRequest()
+          expect(req.method).toBe('PATCH')
+          expect(req.requestHeaders['Upload-Offset']).toBe(`${offset}`)
+          expect(req.requestHeaders['Upload-Length']).toBe(undefined)
+          expect(req.bodySize).toBe(7)
+          req.respondWith({
+            status: 204,
+            responseHeaders: {
+              'Upload-Offset': `${offset + 7}`,
+            },
+          })
+        }
+
+        // The stream ended exactly on a chunk boundary, so the length is only
+        // known now and is declared with a final, empty PATCH request.
+        req = await testStack.nextRequest()
+        expect(req.method).toBe('PATCH')
+        expect(req.requestHeaders['Upload-Offset']).toBe('14')
+        expect(req.requestHeaders['Upload-Length']).toBe('14')
+        expect(req.bodySize).toBe(0)
+        req.respondWith({
+          status: 204,
+          responseHeaders: {
+            'Upload-Offset': '14',
+          },
+        })
+
+        await options.onSuccess.toBeCalled()
+      })
+
       it('should throw an error if the source provides less data than uploadSize', async () => {
         const input = new stream.PassThrough()
         input.end('hello world')
