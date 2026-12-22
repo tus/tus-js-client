@@ -246,6 +246,62 @@ describe('tus', () => {
       expect(localStorage.getItem('tus::fingerprinted::1337')).toBe(null)
     })
 
+    describe('network errors with the XMLHttpRequest stack', () => {
+      beforeEach(() => {
+        jasmine.Ajax.install()
+      })
+
+      afterEach(() => {
+        jasmine.Ajax.uninstall()
+      })
+
+      it('should retry and resume after a PATCH request fails with a network error', async () => {
+        const file = new Blob('hello world'.split(''))
+        const options = {
+          endpoint: 'http://tus.io/uploads',
+          retryDelays: [10],
+          onError: waitableFunction('onError'),
+          onSuccess: waitableFunction('onSuccess'),
+        }
+
+        const upload = new Upload(file, options)
+        upload.start()
+
+        await wait(10)
+        let req = jasmine.Ajax.requests.mostRecent()
+        expect(req.method).toBe('POST')
+        req.respondWith({
+          status: 201,
+          responseHeaders: { Location: '/uploads/blargh' },
+        })
+
+        await wait(10)
+        req = jasmine.Ajax.requests.mostRecent()
+        expect(req.method).toBe('PATCH')
+        req.responseError()
+
+        await wait(50)
+        req = jasmine.Ajax.requests.mostRecent()
+        expect(req.url).toBe('http://tus.io/uploads/blargh')
+        expect(req.method).toBe('HEAD')
+        req.respondWith({
+          status: 204,
+          responseHeaders: { 'Upload-Length': '11', 'Upload-Offset': '0' },
+        })
+
+        await wait(10)
+        req = jasmine.Ajax.requests.mostRecent()
+        expect(req.method).toBe('PATCH')
+        req.respondWith({
+          status: 204,
+          responseHeaders: { 'Upload-Offset': '11' },
+        })
+
+        await options.onSuccess.toBeCalled()
+        expect(options.onError).not.toHaveBeenCalled()
+      })
+    })
+
     describe('resolving of URIs', () => {
       // Disable these tests for IE 10 and 11 because it's not possible to overwrite
       // the navigator.product property.
