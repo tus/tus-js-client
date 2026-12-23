@@ -73,6 +73,8 @@ onSuccess: function (payload) {
 }
 ```
 
+For example, the server might store the last chunk but return an error for the final `PATCH`. If the client retries and a `HEAD` request shows that all bytes have arrived, it calls `onSuccess` with the `HEAD` response. That response may lack the `Upload-Info` header shown above. If your application processes the file after upload, check the processing result separately.
+
 #### onError
 
 _Default value:_ `null`
