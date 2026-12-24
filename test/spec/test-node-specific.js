@@ -12,7 +12,7 @@ import { FileUrlStorage } from 'tus-js-client/node/FileUrlStorage'
 import { NodeHttpStack } from 'tus-js-client/node/NodeHttpStack'
 import { NodeStreamFileSource } from 'tus-js-client/node/sources/NodeStreamFileSource'
 import { assertUrlStorage } from './helpers/assertUrlStorage.js'
-import { TestHttpStack, waitableFunction } from './helpers/utils.js'
+import { TestHttpStack, wait, waitableFunction } from './helpers/utils.js'
 
 describe('tus', () => {
   describe('#canStoreURLs', () => {
@@ -500,6 +500,67 @@ describe('tus', () => {
       ret = await source.slice(20, 100)
       expect(ret.done).toBe(true)
       expect(ret.value.toString()).toBe('UVWXYZ')
+    })
+
+    it('should return the same data for overlapping slice calls', async () => {
+      const input = new stream.PassThrough()
+      const source = new NodeStreamFileSource(input)
+
+      const first = source.slice(0, 5)
+      const second = source.slice(0, 5)
+      input.write('ABCDE')
+      await wait(10)
+      input.write('FGHIJ')
+
+      expect((await first).value.toString()).toBe('ABCDE')
+      expect((await second).value.toString()).toBe('ABCDE')
+      expect((await source.slice(5, 10)).value.toString()).toBe('FGHIJ')
+    })
+
+    it('should not block later slice calls if the stream ends without more data', async () => {
+      const input = new stream.PassThrough()
+      const source = new NodeStreamFileSource(input)
+
+      input.write('ABCDE')
+      expect((await source.slice(0, 5)).value.toString()).toBe('ABCDE')
+
+      source.slice(5, 10)
+      await wait(10)
+      input.end()
+
+      const ret = await Promise.race([source.slice(5, 10), wait(200)])
+      expect(ret).toEqual({ value: Buffer.alloc(0), size: 0, done: true })
+    })
+
+    it('should keep data if the stream returns more than requested', async () => {
+      // In object mode, `read` returns entire chunks, regardless of the requested size.
+      const input = new stream.PassThrough({ objectMode: true })
+      const source = new NodeStreamFileSource(input)
+
+      const slices = [source.slice(0, 5), source.slice(0, 5), source.slice(5, 10)]
+      input.end(Buffer.from('ABCDEFGHIJ'))
+
+      const contents = []
+      for (const slice of slices) {
+        const { value, size, done } = await slice
+        expect(size).toBe(value.length)
+        contents.push(value.toString())
+        if (contents.length < 3) expect(done).toBe(false)
+      }
+      expect(contents).toEqual(['ABCDE', 'ABCDE', 'FGHIJ'])
+      expect((await source.slice(10, 15)).done).toBe(true)
+    })
+
+    it('should not block later slice calls after an error', async () => {
+      const input = new stream.PassThrough()
+      const source = new NodeStreamFileSource(input)
+
+      const first = source.slice(0, 5)
+      const second = source.slice(0, 5)
+      input.destroy(new Error('stream failed'))
+
+      await expectAsync(first).toBeRejectedWithError('stream failed')
+      await expectAsync(second).toBeRejectedWithError('stream failed')
     })
 
     it('should pass through errors', async () => {

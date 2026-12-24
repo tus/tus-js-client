@@ -39,6 +39,9 @@ export class WebStreamFileSource implements FileSource {
 
   private _done = false
 
+  // Settles once all previous slice calls are done. It never rejects.
+  private _previousSlices: Promise<unknown> = Promise.resolve()
+
   // Setting the size to null indicates that we have no calculation available
   // for how much data this stream will emit requiring the user to specify
   // it manually (see the `uploadSize` option).
@@ -54,7 +57,17 @@ export class WebStreamFileSource implements FileSource {
     this._reader = stream.getReader()
   }
 
-  async slice(start: number, end: number): Promise<SliceResult> {
+  // If an upload is paused while it waits for data, its slice call stays pending and
+  // the resumed upload requests the same range again. Slice calls must therefore run
+  // one after another, so the later call finds the data in the buffer. Otherwise, it
+  // would wait for another chunk, although the requested data is already available.
+  slice(start: number, end: number): Promise<SliceResult> {
+    const result = this._previousSlices.then(() => this._slice(start, end))
+    this._previousSlices = result.catch(() => {})
+    return result
+  }
+
+  private async _slice(start: number, end: number): Promise<SliceResult> {
     if (start < this._bufferOffset) {
       throw new Error("Requested data is before the reader's current offset")
     }

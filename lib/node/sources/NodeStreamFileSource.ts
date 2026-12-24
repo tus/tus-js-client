@@ -6,14 +6,20 @@ import type { FileSource } from '../../options.js'
  * stream. It will wait until enough data is available to satisfy
  * the size requirement before resolving.
  * Only if the stream ends, the function may resolve with a buffer
- * smaller than the size argument.
+ * smaller than the size argument, or an empty buffer if no data is left.
  * Note that we rely on the stream behaving as Node.js documents:
  * https://nodejs.org/api/stream.html#readablereadsize
  */
 function readChunk(stream: Readable, size: number) {
   return new Promise<Buffer>((resolve, reject) => {
-    const onError = (err: Error) => {
+    const cleanup = () => {
+      stream.off('error', onError)
       stream.off('readable', onReadable)
+      stream.off('end', onEnd)
+    }
+
+    const onError = (err: Error) => {
+      cleanup()
       reject(err)
     }
 
@@ -22,15 +28,21 @@ function readChunk(stream: Readable, size: number) {
       const chunk = stream.read(size)
 
       if (chunk != null) {
-        stream.off('error', onError)
-        stream.off('readable', onReadable)
-
+        cleanup()
         resolve(chunk)
       }
     }
 
+    // If no data is left, `read()` only returns null. Settle nonetheless, because
+    // later slice calls wait for this read.
+    const onEnd = () => {
+      cleanup()
+      resolve(Buffer.alloc(0))
+    }
+
     stream.once('error', onError)
     stream.on('readable', onReadable)
+    stream.once('end', onEnd)
   })
 }
 
@@ -62,6 +74,9 @@ export class NodeStreamFileSource implements FileSource {
 
   private _error: Error | null = null
 
+  // Settles once all previous slice calls are done. It never rejects.
+  private _previousSlices: Promise<unknown> = Promise.resolve()
+
   constructor(stream: Readable) {
     this._stream = stream
 
@@ -74,7 +89,17 @@ export class NodeStreamFileSource implements FileSource {
     })
   }
 
-  async slice(start: number, end: number) {
+  // If an upload is paused while it waits for data, its slice call stays pending and
+  // the resumed upload requests the same range again. Slice calls must therefore run
+  // one after another, so the later call finds the data in the buffer. Otherwise, each
+  // call would take a different chunk from the stream for the same range.
+  slice(start: number, end: number) {
+    const result = this._previousSlices.then(() => this._slice(start, end))
+    this._previousSlices = result.catch(() => {})
+    return result
+  }
+
+  private async _slice(start: number, end: number) {
     // Fail fast if the caller requests a proportion of the data which is not
     // available any more.
     if (start < this._bufPos) {
@@ -89,41 +114,26 @@ export class NodeStreamFileSource implements FileSource {
       throw this._error
     }
 
-    let returnBuffer: Buffer & { size?: number }
-    // Always attempt to drain the buffer first, even if this means that we
-    // return less data than the caller requested.
-    if (start < this._bufPos + this._buf.length) {
-      const bufStart = start - this._bufPos
-      const bufEnd = Math.min(this._buf.length, end - this._bufPos)
-
-      returnBuffer = this._buf.slice(bufStart, bufEnd)
-    } else {
-      returnBuffer = Buffer.alloc(0)
-    }
-
-    // If the stream has ended already, read calls would not finish, so return early here.
-    if (this._ended) {
-      const size = returnBuffer.length
-      return { value: returnBuffer, size, done: true }
-    }
+    // Drop the data before `start`, which will not be requested again.
+    let buffer = this._buf.subarray(start - this._bufPos)
 
     // If we could not satisfy the slice request from the buffer only, read more data from
-    // the stream and add it to the buffer.
+    // the stream and add it to the buffer. If the stream has ended already, read calls would
+    // not finish.
     const requestedSize = end - start
-    if (requestedSize > returnBuffer.length) {
-      // Note: We assume that the stream returns not more than the requested size.
-      const newChunk = await readChunk(this._stream, requestedSize - returnBuffer.length)
-
-      // Append the new chunk to the buffer
-      returnBuffer = Buffer.concat([returnBuffer, newChunk])
+    if (!this._ended && requestedSize > buffer.length) {
+      const newChunk = await readChunk(this._stream, requestedSize - buffer.length)
+      buffer = Buffer.concat([buffer, newChunk])
     }
 
-    // Important: Store the read data, so consecutive slice calls can access the same data.
-    this._buf = returnBuffer
+    // Important: Store all of the read data, so consecutive slice calls can access the same
+    // data. It can be more than requested, e.g. if the stream is in object mode.
+    this._buf = buffer
     this._bufPos = start
 
-    const size = returnBuffer.length
-    return { value: returnBuffer, size, done: this._ended }
+    const value = buffer.subarray(0, requestedSize)
+    const size = value.length
+    return { value, size, done: this._ended && size === buffer.length }
   }
 
   close() {
