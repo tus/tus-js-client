@@ -649,6 +649,36 @@ describe('tus', () => {
       expect(upload.url).toBe('http://tus.io/files/upload')
     })
 
+    it('should emit an error if the file size does not match an empty upload from a specified url', async () => {
+      const testStack = new TestHttpStack()
+      const options = {
+        httpStack: testStack,
+        uploadUrl: 'http://tus.io/files/upload',
+        onSuccess: waitableFunction('onSuccess'),
+        onError: waitableFunction('onError'),
+      }
+
+      const upload = new Upload(getBlob('hello world'), options)
+      upload.start()
+
+      const req = await testStack.nextRequest()
+      expect(req.method).toBe('HEAD')
+      req.respondWith({
+        status: 200,
+        responseHeaders: {
+          'Upload-Length': '100',
+          'Upload-Offset': '0',
+        },
+      })
+
+      const err = await options.onError.toBeCalled()
+      expect(err.message).toBe(
+        'tus: cannot resume upload with a length of 100 bytes on the server using an input with a size of 11 bytes',
+      )
+      expect(options.onSuccess).not.toHaveBeenCalled()
+      expect(await Promise.race([testStack.nextRequest(), wait(200)])).toBe('timed out')
+    })
+
     for (const { desc, protocol, length, offset } of [
       { desc: 'a longer upload', protocol: 'tus-v1', length: 100, offset: 3 },
       { desc: 'a shorter upload', protocol: 'tus-v1', length: 5, offset: 3 },
