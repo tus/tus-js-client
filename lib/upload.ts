@@ -105,6 +105,9 @@ export class BaseUpload {
   // parts, if the parallelUploads option is used.
   private _parallelUploadUrls?: string[]
 
+  // True if this instance uploads one part of a parallel upload.
+  private _isPartialUpload = false
+
   // True if the remote upload resource's length is deferred (either taken from
   // upload options or HEAD response)
   private _uploadLengthDeferred: boolean
@@ -365,6 +368,7 @@ export class BaseUpload {
 
         // @ts-expect-error `value` is unknown and not an UploadInput
         const upload = new BaseUpload(value, options)
+        upload._isPartialUpload = true
         upload.start()
 
         // Store the upload in an array, so we can later abort them if necessary.
@@ -745,6 +749,22 @@ export class BaseUpload {
       this.options.protocol === PROTOCOL_TUS_V1
     ) {
       throw new DetailedError('tus: invalid or missing length value', undefined, req, res)
+    }
+
+    // If both lengths are known, they must match. Otherwise, we would upload the wrong data or
+    // report success for an incomplete upload. The stored URL is kept because the upload is still
+    // valid on the server. This is not a DetailedError because retrying cannot resolve the mismatch.
+    // Parts of a parallel upload are not checked, because rejecting only some of the parts
+    // would let the others continue.
+    if (
+      !this._isPartialUpload &&
+      this._size != null &&
+      !Number.isNaN(length) &&
+      length !== this._size
+    ) {
+      throw new Error(
+        `tus: cannot resume upload with a length of ${length} bytes on the server using an input with a size of ${this._size} bytes`,
+      )
     }
 
     if (typeof this.options.onUploadUrlAvailable === 'function') {
