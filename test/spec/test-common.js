@@ -99,6 +99,8 @@ describe('tus', () => {
         httpStack: testStack,
         endpoint: 'http://tus.io/uploads',
         uploadUrl: 'http://tus.io/uploads/resuming',
+        onSuccess: waitableFunction('onSuccess'),
+        onError: waitableFunction('onError'),
       }
 
       const upload = new Upload(file, options)
@@ -121,6 +123,33 @@ describe('tus', () => {
 
       // The upload URL should be cleared when tus-js.client tries to create a new upload.
       expect(upload.url).toBe(null)
+
+      req.respondWith({
+        status: 201,
+        responseHeaders: {
+          Location: 'http://tus.io/uploads/new',
+        },
+      })
+
+      req = await testStack.nextRequest()
+      expect(req.url).toBe('http://tus.io/uploads/new')
+      expect(req.method).toBe('PATCH')
+      expect(req.requestHeaders['Upload-Offset']).toBe('0')
+      expect(req.bodySize).toBe(11)
+
+      req.respondWith({
+        status: 204,
+        responseHeaders: {
+          'Upload-Offset': '11',
+        },
+      })
+
+      await options.onSuccess.toBeCalled()
+      expect(upload.url).toBe('http://tus.io/uploads/new')
+
+      // The failed attempt to resume must not be reported once the new upload is done.
+      const result = await Promise.race([options.onError.toBeCalled(), wait(200)])
+      expect(result).toBe('timed out')
     })
 
     it('should create an upload using the creation-with-data extension', async () => {

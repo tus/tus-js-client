@@ -727,6 +727,8 @@ export class BaseUpload {
       // Try to create a new upload
       this.url = null
       await this._createUpload()
+      // _createUpload also transfers the data, so there is nothing left to resume.
+      return
     }
 
     const offsetStr = res.getHeader('Upload-Offset')
