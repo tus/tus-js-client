@@ -77,8 +77,11 @@ export class BaseUpload {
   // The offset used in the current PATCH request
   private _offset = 0
 
-  // True if the current PATCH request has been aborted
-  private _aborted = false
+  // The number of times that the upload has been aborted. Every run (i.e. the work caused
+  // by one `start` call) remembers the value from its beginning and must stop once the
+  // value has changed. A simple flag is not sufficient because `start` would have to
+  // reset it, which revives an aborted run that is still waiting, e.g. for its source.
+  private _abortCount = 0
 
   // The file's size in bytes
   private _size: number | null = null
@@ -217,19 +220,31 @@ export class BaseUpload {
 
     // Note: `start` does not return a Promise or await the preparation on purpose.
     // Its supposed to return immediately and start the upload in the background.
-    this._prepareAndStartUpload().catch((err) => {
+    const run = this._abortCount
+    this._prepareAndStartUpload(run).catch((err) => {
       if (!(err instanceof Error)) {
         throw new Error(`tus: value thrown that is not an error: ${err}`)
       }
 
       // Errors from the actual upload requests will bubble up to here, where
       // we then consider retrying them. Other functions should not call _emitError on their own.
-      this._retryOrEmitError(err)
+      this._retryOrEmitError(run, err)
     })
   }
 
-  private async _prepareAndStartUpload(): Promise<void> {
+  /**
+   * Throws if the upload has been aborted since the given run was started. The error only
+   * unwinds the run and is never exposed to the user (see _retryOrEmitError).
+   */
+  private _ensureNotAborted(run: number): void {
+    if (run !== this._abortCount) {
+      throw new Error('tus: upload has been aborted')
+    }
+  }
+
+  private async _prepareAndStartUpload(run: number): Promise<void> {
     this._fingerprint = await this.options.fingerprint(this.file, this.options)
+    this._ensureNotAborted(run)
     if (this._fingerprint == null) {
       log(
         'No fingerprint was calculated meaning that the upload cannot be stored in the URL storage.',
@@ -240,6 +255,7 @@ export class BaseUpload {
 
     if (this._source == null) {
       this._source = await this.options.fileReader.openFile(this.file, this.options.chunkSize)
+      this._ensureNotAborted(run)
     }
 
     // First, we look at the uploadLengthDeferred option.
@@ -266,7 +282,7 @@ export class BaseUpload {
     if (this.options.parallelUploads > 1 || this._parallelUploadUrls != null) {
       await this._startParallelUpload()
     } else {
-      await this._startSingleUpload()
+      await this._startSingleUpload(run)
     }
   }
 
@@ -425,28 +441,23 @@ export class BaseUpload {
    *
    * @api private
    */
-  private async _startSingleUpload(): Promise<void> {
-    // Reset the aborted flag when the upload is started or else the
-    // _performUpload will stop before sending a request if the upload has been
-    // aborted previously.
-    this._aborted = false
-
+  private async _startSingleUpload(run: number): Promise<void> {
     // The upload had been started previously and we should reuse this URL.
     if (this.url != null) {
       log(`Resuming upload from previous URL: ${this.url}`)
-      return await this._resumeUpload()
+      return await this._resumeUpload(run)
     }
 
     // A URL has manually been specified, so we try to resume
     if (this.options.uploadUrl != null) {
       log(`Resuming upload from provided URL: ${this.options.uploadUrl}`)
       this.url = this.options.uploadUrl
-      return await this._resumeUpload()
+      return await this._resumeUpload(run)
     }
 
     // An upload has not started for the file yet, so we start a new one
     log('Creating a new upload')
-    return await this._createUpload()
+    return await this._createUpload(run)
   }
 
   /**
@@ -460,8 +471,8 @@ export class BaseUpload {
    * @return {Promise} The Promise will be resolved/rejected when the requests finish.
    */
   async abort(shouldTerminate = false): Promise<void> {
-    // Set the aborted flag before any `await`s, so no new requests are started.
-    this._aborted = true
+    // Mark current runs as aborted before any `await`s, so no new requests are started.
+    this._abortCount++
 
     // Stop any parallel partial uploads, that have been started in _startParallelUploads.
     if (this._parallelUploads != null) {
@@ -490,9 +501,6 @@ export class BaseUpload {
   }
 
   private _emitError(err: Error): void {
-    // Do not emit errors, e.g. from aborted HTTP requests, if the upload has been stopped.
-    if (this._aborted) return
-
     if (typeof this.options.onError === 'function') {
       this.options.onError(err)
     } else {
@@ -500,9 +508,9 @@ export class BaseUpload {
     }
   }
 
-  private _retryOrEmitError(err: Error): void {
-    // Do not retry if explicitly aborted
-    if (this._aborted) return
+  private _retryOrEmitError(run: number, err: Error): void {
+    // Do not retry or emit errors, e.g. from aborted HTTP requests, if explicitly aborted
+    if (run !== this._abortCount) return
 
     // Check if we should retry, when enabled, before sending the error to the user.
     if (this.options.retryDelays != null) {
@@ -514,7 +522,11 @@ export class BaseUpload {
         this._retryAttempt = 0
       }
 
-      if (shouldRetry(err, this._retryAttempt, this.options)) {
+      const retry = shouldRetry(err, this._retryAttempt, this.options)
+      // The upload may have been aborted inside the onShouldRetry callback.
+      if (run !== this._abortCount) return
+
+      if (retry) {
         const delay = this.options.retryDelays[this._retryAttempt++]
 
         this._offsetBeforeRetry = this._offset
@@ -588,7 +600,7 @@ export class BaseUpload {
    *
    * @api private
    */
-  private async _createUpload(): Promise<void> {
+  private async _createUpload(run: number): Promise<void> {
     if (!this.options.endpoint) {
       throw new Error('tus: unable to create upload because no endpoint is provided')
     }
@@ -614,7 +626,7 @@ export class BaseUpload {
     try {
       if (this.options.uploadDataDuringCreation && !this._uploadLengthDeferred) {
         this._offset = 0
-        res = await this._addChunkToRequest(req)
+        res = await this._addChunkToRequest(run, req)
       } else {
         if (
           this.options.protocol === PROTOCOL_IETF_DRAFT_03 ||
@@ -645,6 +657,8 @@ export class BaseUpload {
       throw new Error('tus: Expected options.endpoint to be set')
     }
 
+    // Even if aborted in the meantime, keep the URL for resuming, unless another run set one.
+    if (this.url != null) this._ensureNotAborted(run)
     this.url = resolveUrl(this.options.endpoint, location)
     log(`Created upload at ${this.url}`)
 
@@ -660,12 +674,13 @@ export class BaseUpload {
     }
 
     await this._saveUploadInUrlStorage()
+    this._ensureNotAborted(run)
 
     if (this.options.uploadDataDuringCreation) {
-      await this._handleUploadResponse(req, res)
+      await this._handleUploadResponse(run, req, res)
     } else {
       this._offset = 0
-      await this._performUpload()
+      await this._performUpload(run)
     }
   }
 
@@ -676,7 +691,7 @@ export class BaseUpload {
    *
    * @api private
    */
-  private async _resumeUpload(): Promise<void> {
+  private async _resumeUpload(run: number): Promise<void> {
     if (this.url == null) {
       throw new Error('tus: Expected url to be set')
     }
@@ -692,6 +707,7 @@ export class BaseUpload {
 
       throw new DetailedError('tus: failed to resume upload', err, req, undefined)
     }
+    this._ensureNotAborted(run)
 
     const status = res.getStatus()
     if (!inStatusCategory(status, 200)) {
@@ -708,6 +724,7 @@ export class BaseUpload {
         // Remove stored fingerprint and corresponding endpoint,
         // on client errors since the file can not be found
         await this._removeFromUrlStorage()
+        this._ensureNotAborted(run)
       }
 
       if (!this.options.endpoint) {
@@ -722,7 +739,7 @@ export class BaseUpload {
 
       // Try to create a new upload
       this.url = null
-      await this._createUpload()
+      await this._createUpload(run)
     }
 
     const offsetStr = res.getHeader('Upload-Offset')
@@ -752,6 +769,7 @@ export class BaseUpload {
     }
 
     await this._saveUploadInUrlStorage()
+    this._ensureNotAborted(run)
 
     // Upload has already been completed and we do not need to send additional
     // data to the server
@@ -762,7 +780,7 @@ export class BaseUpload {
     }
 
     this._offset = offset
-    await this._performUpload()
+    await this._performUpload(run)
   }
 
   /**
@@ -772,11 +790,11 @@ export class BaseUpload {
    *
    * @api private
    */
-  private async _performUpload(): Promise<void> {
+  private async _performUpload(run: number): Promise<void> {
     // If the upload has been aborted, we will not send the next PATCH request.
     // This is important if the abort method was called during a callback, such
     // as onChunkComplete or onProgress.
-    if (this._aborted) {
+    if (run !== this._abortCount) {
       return
     }
 
@@ -799,10 +817,10 @@ export class BaseUpload {
 
     let res: HttpResponse
     try {
-      res = await this._addChunkToRequest(req)
+      res = await this._addChunkToRequest(run, req)
     } catch (err) {
       // Don't emit an error if the upload was aborted manually
-      if (this._aborted) {
+      if (run !== this._abortCount) {
         return
       }
 
@@ -817,12 +835,13 @@ export class BaseUpload {
         undefined,
       )
     }
+    this._ensureNotAborted(run)
 
     if (!inStatusCategory(res.getStatus(), 200)) {
       throw new DetailedError('tus: unexpected response while uploading chunk', undefined, req, res)
     }
 
-    await this._handleUploadResponse(req, res)
+    await this._handleUploadResponse(run, req, res)
   }
 
   /**
@@ -831,7 +850,7 @@ export class BaseUpload {
    *
    * @api private
    */
-  private async _addChunkToRequest(req: HttpRequest): Promise<HttpResponse> {
+  private async _addChunkToRequest(run: number, req: HttpRequest): Promise<HttpResponse> {
     const start = this._offset
     let end = this._offset + this.options.chunkSize
 
@@ -857,9 +876,10 @@ export class BaseUpload {
       end = this._size
     }
 
-    // TODO: What happens if abort is called during slice?
     // @ts-expect-error _source is set here
     const { value, size, done } = await this._source.slice(start, end)
+    // If aborted in the meantime, the source keeps the data available for the next run.
+    this._ensureNotAborted(run)
     const sizeOfValue = size ?? 0
 
     // If the upload length is deferred, the upload size was not specified during
@@ -903,7 +923,11 @@ export class BaseUpload {
    *
    * @api private
    */
-  private async _handleUploadResponse(req: HttpRequest, res: HttpResponse): Promise<void> {
+  private async _handleUploadResponse(
+    run: number,
+    req: HttpRequest,
+    res: HttpResponse,
+  ): Promise<void> {
     // TODO: || '' is not very good.
     const offset = Number.parseInt(res.getHeader('Upload-Offset') || '', 10)
     if (Number.isNaN(offset)) {
@@ -922,7 +946,7 @@ export class BaseUpload {
       return
     }
 
-    await this._performUpload()
+    await this._performUpload(run)
   }
 
   /**

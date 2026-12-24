@@ -84,7 +84,8 @@ export class WebStreamFileSource implements FileSource {
       }
 
       const size = value instanceof Blob ? value.size : value.length
-      const done = this._done
+      // The buffer can hold more than requested, e.g. if chunkSize was lowered before resuming.
+      const done = this._done && size === len(this._buffer)
       return { value, size, done }
     }
 

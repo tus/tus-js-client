@@ -12,7 +12,7 @@ import { FileUrlStorage } from 'tus-js-client/node/FileUrlStorage'
 import { NodeHttpStack } from 'tus-js-client/node/NodeHttpStack'
 import { NodeStreamFileSource } from 'tus-js-client/node/sources/NodeStreamFileSource'
 import { assertUrlStorage } from './helpers/assertUrlStorage.js'
-import { TestHttpStack, wait, waitableFunction } from './helpers/utils.js'
+import { assertPauseWhileReading, TestHttpStack, wait, waitableFunction } from './helpers/utils.js'
 
 describe('tus', () => {
   describe('#canStoreURLs', () => {
@@ -104,6 +104,26 @@ describe('tus', () => {
 
         input.end('hello WORLD')
         await expectHelloWorldUpload(input, options)
+      })
+
+      it('should not lose data when paused while waiting for the stream', async () => {
+        const input = new stream.PassThrough()
+        const testStack = new TestHttpStack()
+        const options = {
+          httpStack: testStack,
+          endpoint: '/uploads',
+          chunkSize: 5,
+          uploadSize: 10,
+          onSuccess: waitableFunction('onSuccess'),
+          onError: waitableFunction('onError'),
+        }
+
+        const upload = new Upload(input, options)
+        await assertPauseWhileReading(upload, testStack, (data) => input.write(data))
+
+        await options.onSuccess.toBeCalled()
+        expect(options.onSuccess).toHaveBeenCalledTimes(1)
+        expect(options.onError).not.toHaveBeenCalled()
       })
 
       it('should throw an error if the source provides less data than uploadSize', async () => {

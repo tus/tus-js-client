@@ -1238,6 +1238,85 @@ describe('tus', () => {
       expect(result).toBe('timed out')
     })
 
+    it('should only run once when aborted and restarted right after starting', async () => {
+      const testStack = new TestHttpStack()
+      const file = getBlob('hello world')
+      const options = {
+        httpStack: testStack,
+        endpoint: 'http://tus.io/files/',
+        onSuccess: waitableFunction('onSuccess'),
+      }
+
+      const upload = new Upload(file, options)
+      upload.start()
+      upload.abort()
+      upload.start()
+
+      let req = await testStack.nextRequest()
+      expect(req.method).toBe('POST')
+      req.respondWith({ status: 201, responseHeaders: { Location: '/files/foo' } })
+
+      req = await testStack.nextRequest()
+      expect(req.method).toBe('PATCH')
+      expect(req.requestHeaders['Upload-Offset']).toBe('0')
+      req.respondWith({ status: 204, responseHeaders: { 'Upload-Offset': '11' } })
+
+      await options.onSuccess.toBeCalled()
+      expect(await Promise.race([testStack.nextRequest(), wait(100)])).toBe('timed out')
+      expect(options.onSuccess).toHaveBeenCalledTimes(1)
+    })
+
+    for (const shouldRetry of [true, false]) {
+      it(`should stop when aborted inside onShouldRetry, which returns ${shouldRetry}`, async () => {
+        const testStack = new TestHttpStack()
+        const options = {
+          httpStack: testStack,
+          endpoint: 'http://tus.io/files/',
+          retryDelays: [0, 0],
+          onError: jasmine.createSpy('onError'),
+          onShouldRetry: () => {
+            upload.abort()
+            return shouldRetry
+          },
+        }
+
+        const upload = new Upload(getBlob('hello world'), options)
+        upload.start()
+
+        const req = await testStack.nextRequest()
+        req.respondWith({ status: 500 })
+
+        expect(await Promise.race([testStack.nextRequest(), wait(100)])).toBe('timed out')
+        expect(options.onError).not.toHaveBeenCalled()
+      })
+    }
+
+    it('should keep the upload URL when aborted while the POST response is handled', async () => {
+      const testStack = new TestHttpStack()
+      const file = getBlob('hello world')
+      const options = {
+        httpStack: testStack,
+        endpoint: 'http://tus.io/files/',
+        onAfterResponse(req) {
+          if (req.getMethod() === 'POST') upload.abort()
+        },
+      }
+
+      const upload = new Upload(file, options)
+      upload.start()
+
+      let req = await testStack.nextRequest()
+      expect(req.method).toBe('POST')
+      req.respondWith({ status: 201, responseHeaders: { Location: '/files/foo' } })
+      await wait(10)
+
+      upload.start()
+      req = await testStack.nextRequest()
+      expect(req.method).toBe('HEAD')
+      expect(req.url).toBe('http://tus.io/files/foo')
+      upload.abort()
+    })
+
     it('should reset the attempt counter if an upload proceeds', async () => {
       const testStack = new TestHttpStack()
       const file = getBlob('hello world')
