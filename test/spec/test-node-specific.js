@@ -505,6 +505,36 @@ describe('tus', () => {
             })
           }
 
+          it(`should not close slices of a custom source (parallelUploads: ${parallelUploads})`, async () => {
+            // The slices can share a resource, such as a file descriptor, which only the source may close.
+            const slices = []
+            const slice = async () => {
+              const value = stream.Readable.from([Buffer.from('hello')])
+              value.path = temp.path()
+              fs.writeFileSync(value.path, 'hello')
+              slices.push(value)
+              return { value, size: 5, done: true }
+            }
+            const options = {
+              httpStack: new TestHttpStack(),
+              fileReader: { openFile: async () => ({ size: 5 * parallelUploads, slice, close() {} }) },
+              parallelUploads,
+              endpoint: '/uploads',
+              uploadDataDuringCreation: true,
+              retryDelays: null,
+              onBeforeRequest: () => Promise.reject(new Error('not ready')),
+              onError: waitableFunction('onError'),
+            }
+            const upload = new Upload({ path: 'custom' }, options)
+            upload.start()
+
+            const err = await options.onError.toBeCalled()
+            expect(err.message).toContain('not ready')
+            await wait(20)
+            expect(slices.length).toBeGreaterThan(0)
+            expect(slices.filter((value) => value.destroyed).length).toBe(0)
+          })
+
           it(`should close slices if the request cannot be sent (parallelUploads: ${parallelUploads})`, async () => {
             const path = temp.path()
             fs.writeFileSync(path, 'hello world')

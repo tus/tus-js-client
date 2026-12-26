@@ -348,7 +348,7 @@ export class BaseUpload {
 
       // @ts-expect-error We know that `_source` is not null here.
       const { value } = await this._source.slice(part.start, part.end)
-      if (run !== this._abortCount) closeSlice(value)
+      if (run !== this._abortCount) this._source?.closeSlice?.(value)
       this._ensureNotAborted(run)
 
       return new Promise<void>((resolve, reject) => {
@@ -373,11 +373,11 @@ export class BaseUpload {
           },
           // Reject or resolve the promise if the upload errors or completes.
           onSuccess: () => {
-            closeSlice(value)
+            this._source?.closeSlice?.(value)
             resolve()
           },
           onError: (err: Error) => {
-            closeSlice(value)
+            this._source?.closeSlice?.(value)
             reject(err)
           },
           // Based in the progress for this partial upload, calculate the progress
@@ -517,7 +517,7 @@ export class BaseUpload {
         this._parallelUploads.map((upload) => {
           const aborted = upload.abort(shouldTerminate)
           // The next start creates new parts, so the slice of this part is not needed anymore.
-          closeSlice(upload.file)
+          this._source?.closeSlice?.(upload.file)
           return aborted
         }),
       )
@@ -922,7 +922,7 @@ export class BaseUpload {
       return await this._sendSlice(run, req, slice)
     } catch (err) {
       // The slice was not sent (completely) and the next attempt requests a new one.
-      closeSlice(slice.value)
+      this._source?.closeSlice?.(slice.value)
       throw err
     }
   }
@@ -1108,17 +1108,6 @@ function encodeMetadata(metadata: Record<string, string>): string {
   return Object.entries(metadata)
     .map(([key, value]) => `${key} ${Base64.encode(String(value))}`)
     .join(',')
-}
-
-/**
- * Close a slice that is not needed anymore. In Node.js, slices of files are streams, which
- * keep the file open until they are read completely or destroyed. The source is not affected.
- *
- * @api private
- */
-function closeSlice(value: unknown): void {
-  const stream = value as { destroy?: unknown } | null | undefined
-  if (typeof stream?.destroy === 'function') stream.destroy()
 }
 
 /**

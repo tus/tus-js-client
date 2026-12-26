@@ -116,6 +116,9 @@ export interface FileReader {
 export interface FileSource {
   size: number | null
   slice(start: number, end: number): Promise<SliceResult>
+  // Called for slices that might not have been read completely, e.g. because the upload was aborted.
+  // Only needed if slices hold resources until then, such as an open file. It can be called repeatedly.
+  closeSlice?(value: unknown): void
   close(): void
 }
 

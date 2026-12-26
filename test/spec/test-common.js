@@ -1281,6 +1281,23 @@ describe('tus', () => {
       })
     }
 
+    it('should emit one error if opening fails after the upload was restarted', async () => {
+      const onError = jasmine.createSpy('onError')
+      const upload = new Upload(getBlob('hello world'), {
+        httpStack: new TestHttpStack(),
+        fileReader: { openFile: () => wait(20).then(() => Promise.reject(new Error('rejected'))) },
+        endpoint: 'http://tus.io/files/',
+        onError,
+      })
+
+      upload.start()
+      await wait(5)
+      upload.abort()
+      upload.start()
+      await wait(50)
+      expect(onError.calls.allArgs().map(([err]) => err.message)).toEqual(['rejected'])
+    })
+
     for (const aborted of [false, true]) {
       it(`should open the source again if opening failed (aborted: ${aborted})`, async () => {
         const results = [
