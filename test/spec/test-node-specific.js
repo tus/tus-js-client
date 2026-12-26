@@ -508,12 +508,12 @@ describe('tus', () => {
           it(`should not close slices of a custom source (parallelUploads: ${parallelUploads})`, async () => {
             // The slices can share a resource, such as a file descriptor, which only the source may close.
             const slices = []
-            const slice = async () => {
+            const slice = () => {
               const value = stream.Readable.from([Buffer.from('hello')])
               value.path = temp.path()
               fs.writeFileSync(value.path, 'hello')
               slices.push(value)
-              return { value, size: 5, done: true }
+              return Promise.resolve({ value, size: 5, done: true })
             }
             const options = {
               httpStack: new TestHttpStack(),
