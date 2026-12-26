@@ -7,12 +7,12 @@ import stream from 'node:stream'
 import { text } from 'node:stream/consumers'
 import intoStream from 'into-stream'
 import temp from 'temp'
-import { canStoreURLs, Upload } from 'tus-js-client'
+import { canStoreURLs, defaultOptions, Upload } from 'tus-js-client'
 import { FileUrlStorage } from 'tus-js-client/node/FileUrlStorage'
 import { NodeHttpStack } from 'tus-js-client/node/NodeHttpStack'
 import { NodeStreamFileSource } from 'tus-js-client/node/sources/NodeStreamFileSource'
 import { assertUrlStorage } from './helpers/assertUrlStorage.js'
-import { TestHttpStack, waitableFunction } from './helpers/utils.js'
+import { assertPauseWhileReading, TestHttpStack, wait, waitableFunction } from './helpers/utils.js'
 
 describe('tus', () => {
   describe('#canStoreURLs', () => {
@@ -104,6 +104,123 @@ describe('tus', () => {
 
         input.end('hello WORLD')
         await expectHelloWorldUpload(input, options)
+      })
+
+      it('should not lose data when paused while waiting for the stream', async () => {
+        const input = new stream.PassThrough()
+        const testStack = new TestHttpStack()
+        const options = {
+          httpStack: testStack,
+          endpoint: '/uploads',
+          chunkSize: 5,
+          uploadSize: 10,
+          onSuccess: waitableFunction('onSuccess'),
+          onError: waitableFunction('onError'),
+        }
+
+        const upload = new Upload(input, options)
+        await assertPauseWhileReading(upload, testStack, (data) => input.write(data))
+
+        await options.onSuccess.toBeCalled()
+        expect(options.onSuccess).toHaveBeenCalledTimes(1)
+        expect(options.onError).not.toHaveBeenCalled()
+      })
+
+      for (const uploadDataDuringCreation of [false, true]) {
+        it(`should throw an error without retrying if an object exceeds uploadSize (uploadDataDuringCreation: ${uploadDataDuringCreation})`, async () => {
+          // In object mode, `read` returns entire chunks, regardless of the requested size.
+          const input = new stream.PassThrough({ objectMode: true })
+          input.write(Buffer.from('hello world'))
+          const testStack = new TestHttpStack()
+          const options = {
+            httpStack: testStack,
+            endpoint: '/uploads',
+            chunkSize: 100,
+            uploadSize: 5,
+            uploadDataDuringCreation,
+            retryDelays: [0],
+            onError: waitableFunction('onError'),
+          }
+
+          const upload = new Upload(input, options)
+          upload.start()
+
+          if (!uploadDataDuringCreation) {
+            const req = await testStack.nextRequest()
+            expect(req.method).toBe('POST')
+            req.respondWith({ status: 201, responseHeaders: { Location: '/uploads/blargh' } })
+          }
+
+          const err = await Promise.race([options.onError.toBeCalled(), testStack.nextRequest()])
+          expect(err).toEqual(
+            new Error(
+              'tus: upload was configured with a size of 5 bytes, but the source provided at least 11 bytes',
+            ),
+          )
+        })
+      }
+
+      for (const chunkSize of [5, 100]) {
+        it(`should throw an error if an object exceeds uploadSize when resuming a deferred upload (chunkSize: ${chunkSize})`, async () => {
+          const input = new stream.PassThrough({ objectMode: true })
+          input.end(Buffer.from('hello world'))
+          const testStack = new TestHttpStack()
+          const options = {
+            httpStack: testStack,
+            uploadUrl: '/uploads/blargh',
+            chunkSize,
+            uploadSize: 5,
+          }
+          const upload = new Upload(input, options)
+
+          // The limit must also be known if the same upload is started again.
+          for (let i = 0; i < 2; i++) {
+            upload.options.onError = waitableFunction('onError')
+            upload.start()
+
+            const req = await testStack.nextRequest()
+            expect(req.method).toBe('HEAD')
+            req.respondWith({
+              status: 200,
+              responseHeaders: { 'Upload-Offset': '0', 'Upload-Defer-Length': '1' },
+            })
+
+            const err = await Promise.race([
+              upload.options.onError.toBeCalled(),
+              testStack.nextRequest(),
+            ])
+            expect(err.message).toBe(
+              'tus: upload was configured with a size of 5 bytes, but the source provided at least 11 bytes',
+            )
+            // Drop the waiting call from the race above.
+            testStack._pendingWaits.length = 0
+          }
+        })
+      }
+
+      it('should only upload uploadSize bytes from a longer stream', async () => {
+        const input = new stream.PassThrough()
+        input.end('hello world')
+        const testStack = new TestHttpStack()
+        const options = {
+          httpStack: testStack,
+          endpoint: '/uploads',
+          chunkSize: 100,
+          uploadSize: 5,
+          onSuccess: waitableFunction('onSuccess'),
+        }
+
+        const upload = new Upload(input, options)
+        upload.start()
+
+        let req = await testStack.nextRequest()
+        req.respondWith({ status: 201, responseHeaders: { Location: '/uploads/blargh' } })
+
+        req = await testStack.nextRequest()
+        expect(req.method).toBe('PATCH')
+        expect(req.body.toString()).toBe('hello')
+        req.respondWith({ status: 204, responseHeaders: { 'Upload-Offset': 5 } })
+        await options.onSuccess.toBeCalled()
       })
 
       it('should throw an error if the source provides less data than uploadSize', async () => {
@@ -308,6 +425,149 @@ describe('tus', () => {
           'tus: failed to upload chunk at offset 0, caused by Error: upload was configured with a size of 100 bytes, but the source is done after 11 bytes, originated from request (method: PATCH, url: http://tus.io/uploads/foo, response code: n/a, response text: n/a, request id: n/a)',
         )
       })
+
+      describe('closing slices', () => {
+        // Slices of a file are streams, which keep the file open until they are read or destroyed.
+        // The returned file reader collects them and calls `onSlice` for each one.
+        function trackSlices(onSlice = () => {}) {
+          const slices = []
+          const fileReader = {
+            async openFile(...args) {
+              const source = await defaultOptions.fileReader.openFile(...args)
+              const slice = source.slice.bind(source)
+              source.slice = async (...range) => {
+                const result = await slice(...range)
+                slices.push(result.value)
+                onSlice()
+                return result
+              }
+              return source
+            },
+          }
+          return { slices, fileReader }
+        }
+
+        for (const parallelUploads of [1, 2]) {
+          for (const moment of ['while slicing', 'in onProgress']) {
+            it(`should close unsent slices when aborted ${moment} (parallelUploads: ${parallelUploads})`, async () => {
+              const path = temp.path()
+              fs.writeFileSync(path, 'hello world')
+
+              let paused = false
+              const pauseAt = (currentMoment) => {
+                if (paused || currentMoment !== moment) return
+                paused = true
+                upload.abort()
+              }
+
+              const testStack = new TestHttpStack()
+              const { slices, fileReader } = trackSlices(() => pauseAt('while slicing'))
+              const options = {
+                httpStack: testStack,
+                fileReader,
+                parallelUploads,
+                endpoint: '/uploads',
+                uploadDataDuringCreation: true,
+                onProgress: () => pauseAt('in onProgress'),
+                onSuccess: waitableFunction('onSuccess'),
+              }
+              const upload = new Upload(fs.createReadStream(path), options)
+              upload.start()
+              await wait(50)
+
+              expect(paused).toBe(true)
+              expect(slices.length).toBeGreaterThan(0)
+              expect(slices.filter((slice) => !slice.destroyed).length).toBe(0)
+
+              // The input itself can still be used for resuming.
+              testStack._pendingRequests.length = 0
+              upload.start()
+              for (let i = 0; i < parallelUploads; i++) {
+                const req = await testStack.nextRequest()
+                expect(req.method).toBe('POST')
+                req.respondWith({
+                  status: 201,
+                  responseHeaders: {
+                    Location: `http://tus.io/uploads/${i}`,
+                    'Upload-Offset': req.requestHeaders['Upload-Length'],
+                  },
+                })
+              }
+              if (parallelUploads > 1) {
+                const req = await testStack.nextRequest()
+                expect(req.requestHeaders['Upload-Concat']).toContain('final;')
+                req.respondWith({
+                  status: 201,
+                  responseHeaders: { Location: 'http://tus.io/uploads/final' },
+                })
+              }
+              await options.onSuccess.toBeCalled()
+            })
+          }
+
+          it(`should not close slices of a custom source (parallelUploads: ${parallelUploads})`, async () => {
+            // The slices can share a resource, such as a file descriptor, which only the source may close.
+            const slices = []
+            const slice = () => {
+              const value = stream.Readable.from([Buffer.from('hello')])
+              value.path = temp.path()
+              fs.writeFileSync(value.path, 'hello')
+              slices.push(value)
+              return Promise.resolve({ value, size: 5, done: true })
+            }
+            const options = {
+              httpStack: new TestHttpStack(),
+              fileReader: {
+                // The parts of a parallel upload are opened as well.
+                openFile: async (input) => ({
+                  size: slices.includes(input) ? 5 : 5 * parallelUploads,
+                  slice,
+                  close() {},
+                }),
+              },
+              parallelUploads,
+              endpoint: '/uploads',
+              uploadDataDuringCreation: true,
+              retryDelays: null,
+              onBeforeRequest: () => Promise.reject(new Error('not ready')),
+              onError: waitableFunction('onError'),
+            }
+            const upload = new Upload({ path: 'custom' }, options)
+            upload.start()
+
+            const err = await options.onError.toBeCalled()
+            expect(err.message).toContain('not ready')
+            await wait(20)
+            expect(slices.length).toBeGreaterThan(0)
+            expect(slices.filter((value) => value.destroyed).length).toBe(0)
+          })
+
+          it(`should close slices if the request cannot be sent (parallelUploads: ${parallelUploads})`, async () => {
+            const path = temp.path()
+            fs.writeFileSync(path, 'hello world')
+
+            const { slices, fileReader } = trackSlices()
+            const options = {
+              httpStack: new TestHttpStack(),
+              fileReader,
+              parallelUploads,
+              endpoint: '/uploads',
+              uploadDataDuringCreation: true,
+              retryDelays: null,
+              onBeforeRequest: () => Promise.reject(new Error('not ready')),
+              onError: waitableFunction('onError'),
+            }
+            const upload = new Upload(fs.createReadStream(path), options)
+            upload.start()
+
+            const err = await options.onError.toBeCalled()
+            expect(err.message).toContain('not ready')
+            await wait(50)
+            expect(slices.length).toBeGreaterThan(0)
+            expect(slices.filter((slice) => !slice.destroyed).length).toBe(0)
+          })
+        }
+      })
     })
 
     it('should pass through errors from the request', async () => {
@@ -500,6 +760,67 @@ describe('tus', () => {
       ret = await source.slice(20, 100)
       expect(ret.done).toBe(true)
       expect(ret.value.toString()).toBe('UVWXYZ')
+    })
+
+    it('should return the same data for overlapping slice calls', async () => {
+      const input = new stream.PassThrough()
+      const source = new NodeStreamFileSource(input)
+
+      const first = source.slice(0, 5)
+      const second = source.slice(0, 5)
+      input.write('ABCDE')
+      await wait(10)
+      input.write('FGHIJ')
+
+      expect((await first).value.toString()).toBe('ABCDE')
+      expect((await second).value.toString()).toBe('ABCDE')
+      expect((await source.slice(5, 10)).value.toString()).toBe('FGHIJ')
+    })
+
+    it('should not block later slice calls if the stream ends without more data', async () => {
+      const input = new stream.PassThrough()
+      const source = new NodeStreamFileSource(input)
+
+      input.write('ABCDE')
+      expect((await source.slice(0, 5)).value.toString()).toBe('ABCDE')
+
+      source.slice(5, 10)
+      await wait(10)
+      input.end()
+
+      const ret = await Promise.race([source.slice(5, 10), wait(200)])
+      expect(ret).toEqual({ value: Buffer.alloc(0), size: 0, done: true, bufferedEnd: 5 })
+    })
+
+    it('should keep data if the stream returns more than requested', async () => {
+      // In object mode, `read` returns entire chunks, regardless of the requested size.
+      const input = new stream.PassThrough({ objectMode: true })
+      const source = new NodeStreamFileSource(input)
+
+      const slices = [source.slice(0, 5), source.slice(0, 5), source.slice(5, 10)]
+      input.end(Buffer.from('ABCDEFGHIJ'))
+
+      const contents = []
+      for (const slice of slices) {
+        const { value, size, done } = await slice
+        expect(size).toBe(value.length)
+        contents.push(value.toString())
+        if (contents.length < 3) expect(done).toBe(false)
+      }
+      expect(contents).toEqual(['ABCDE', 'ABCDE', 'FGHIJ'])
+      expect((await source.slice(10, 15)).done).toBe(true)
+    })
+
+    it('should not block later slice calls after an error', async () => {
+      const input = new stream.PassThrough()
+      const source = new NodeStreamFileSource(input)
+
+      const first = source.slice(0, 5)
+      const second = source.slice(0, 5)
+      input.destroy(new Error('stream failed'))
+
+      await expectAsync(first).toBeRejectedWithError('stream failed')
+      await expectAsync(second).toBeRejectedWithError('stream failed')
     })
 
     it('should pass through errors', async () => {

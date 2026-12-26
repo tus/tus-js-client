@@ -60,6 +60,11 @@ export class PathFileSource implements FileSource {
     return Promise.resolve({ value: stream, size, done })
   }
 
+  // Every slice opens the file on its own and only closes it if it is read completely.
+  closeSlice(value: unknown) {
+    ;(value as ReadStream).destroy()
+  }
+
   close() {
     // TODO: Ensure that the read streams are closed
     // TODO: Previously, the passed fs.ReadStream was closed here. Should we keep this behavior? If not, this is a breaking change.

@@ -116,6 +116,9 @@ export interface FileReader {
 export interface FileSource {
   size: number | null
   slice(start: number, end: number): Promise<SliceResult>
+  // Called for slices that might not have been read completely, e.g. because the upload was aborted.
+  // Only needed if slices hold resources until then, such as an open file. It can be called repeatedly.
+  closeSlice?(value: unknown): void
   close(): void
 }
 
@@ -127,6 +130,7 @@ export type SliceResult =
       done: true
       value: null
       size: null
+      bufferedEnd?: undefined
     }
   | {
       done: boolean
@@ -136,6 +140,9 @@ export type SliceResult =
       // Should size be returned by the HTTP stack based on the number of uploaded bytes?
       // It would make sense since it likely already counts progress.
       size: number
+      // The position up to which data has already been read from the input. Only provided by
+      // sources that can read more data than requested, e.g. streams in object mode.
+      bufferedEnd?: number
     }
 
 export interface HttpStack {

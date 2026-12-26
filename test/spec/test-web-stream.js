@@ -1,5 +1,5 @@
 import { Upload } from 'tus-js-client'
-import { TestHttpStack, waitableFunction } from './helpers/utils.js'
+import { assertPauseWhileReading, TestHttpStack, wait, waitableFunction } from './helpers/utils.js'
 
 describe('tus', () => {
   describe('#Upload', () => {
@@ -81,6 +81,86 @@ describe('tus', () => {
 
       it('should read multiple times from the reader', async () => {
         await assertReaderUpload({ chunkSize: 100, readSize: 6 })
+      })
+
+      it('should send all data when resumed with a smaller chunk size', async () => {
+        let controller
+        const input = new ReadableStream({
+          start(c) {
+            controller = c
+          },
+        })
+        const testStack = new TestHttpStack()
+        const options = {
+          httpStack: testStack,
+          endpoint: '/uploads',
+          chunkSize: 10,
+          uploadLengthDeferred: true,
+          onSuccess: waitableFunction('onSuccess'),
+        }
+
+        const upload = new Upload(input, options)
+        upload.start()
+        let req = await testStack.nextRequest()
+        req.respondWith({ status: 201, responseHeaders: { Location: '/uploads/blargh' } })
+        await wait(10)
+
+        // The paused run reads all of the data, which is more than one of the new chunks.
+        upload.abort()
+        controller.enqueue(new TextEncoder().encode('ABCDEFGH'))
+        controller.close()
+        await wait(10)
+        upload.options.chunkSize = 5
+        upload.start()
+
+        req = await testStack.nextRequest()
+        expect(req.method).toBe('HEAD')
+        req.respondWith({
+          status: 200,
+          responseHeaders: { 'Upload-Offset': '0', 'Upload-Defer-Length': '1' },
+        })
+
+        for (const [offset, content, length] of [
+          [0, 'ABCDE', undefined],
+          [5, 'FGH', '8'],
+        ]) {
+          req = await testStack.nextRequest()
+          expect(req.requestHeaders['Upload-Offset']).toBe(`${offset}`)
+          expect(req.requestHeaders['Upload-Length']).toBe(length)
+          expect(new TextDecoder().decode(req.body)).toBe(content)
+          req.respondWith({
+            status: 204,
+            responseHeaders: { 'Upload-Offset': `${offset + content.length}` },
+          })
+        }
+        await options.onSuccess.toBeCalled()
+      })
+
+      it('should not lose data when paused while waiting for the stream', async () => {
+        let controller
+        const input = new ReadableStream({
+          start(c) {
+            controller = c
+          },
+        })
+        const testStack = new TestHttpStack()
+        const options = {
+          httpStack: testStack,
+          endpoint: '/uploads',
+          chunkSize: 5,
+          uploadSize: 10,
+          onSuccess: waitableFunction('onSuccess'),
+          onError: waitableFunction('onError'),
+        }
+
+        const upload = new Upload(input, options)
+        await assertPauseWhileReading(upload, testStack, (data) =>
+          controller.enqueue(new TextEncoder().encode(data)),
+        )
+
+        await options.onSuccess.toBeCalled()
+        expect(options.onSuccess).toHaveBeenCalledTimes(1)
+        expect(options.onError).not.toHaveBeenCalled()
       })
 
       it('should use multiple PATCH requests', async () => {

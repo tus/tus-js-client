@@ -12,6 +12,7 @@ import {
   PROTOCOL_IETF_DRAFT_05,
   PROTOCOL_TUS_V1,
   type PreviousUpload,
+  type SliceResult,
   type SliceType,
   type UploadInput,
   type UploadOptions,
@@ -77,8 +78,11 @@ export class BaseUpload {
   // The offset used in the current PATCH request
   private _offset = 0
 
-  // True if the current PATCH request has been aborted
-  private _aborted = false
+  // The number of times that the upload has been aborted. Every run (i.e. the work caused
+  // by one `start` call) remembers the value from its beginning and must stop once the
+  // value has changed. A simple flag is not sufficient because `start` would have to
+  // reset it, which revives an aborted run that is still waiting, e.g. for its source.
+  private _abortCount = 0
 
   // The file's size in bytes
   private _size: number | null = null
@@ -87,6 +91,9 @@ export class BaseUpload {
   // with a unified interface for getting its size and slice chunks from its
   // content allowing us to easily handle Files, Blobs, Buffers and Streams.
   private _source?: FileSource
+
+  // The Promise for the Source object from the first `openFile` call (see _openSource).
+  private _sourcePromise?: Promise<FileSource>
 
   // The current count of attempts which have been made. Zero indicates none.
   private _retryAttempt = 0
@@ -217,19 +224,31 @@ export class BaseUpload {
 
     // Note: `start` does not return a Promise or await the preparation on purpose.
     // Its supposed to return immediately and start the upload in the background.
-    this._prepareAndStartUpload().catch((err) => {
+    const run = this._abortCount
+    this._prepareAndStartUpload(run).catch((err) => {
       if (!(err instanceof Error)) {
         throw new Error(`tus: value thrown that is not an error: ${err}`)
       }
 
       // Errors from the actual upload requests will bubble up to here, where
       // we then consider retrying them. Other functions should not call _emitError on their own.
-      this._retryOrEmitError(err)
+      this._retryOrEmitError(run, err)
     })
   }
 
-  private async _prepareAndStartUpload(): Promise<void> {
+  /**
+   * Throws if the upload has been aborted since the given run was started. The error only
+   * unwinds the run and is never exposed to the user (see _retryOrEmitError).
+   */
+  private _ensureNotAborted(run: number): void {
+    if (run !== this._abortCount) {
+      throw new Error('tus: upload has been aborted')
+    }
+  }
+
+  private async _prepareAndStartUpload(run: number): Promise<void> {
     this._fingerprint = await this.options.fingerprint(this.file, this.options)
+    this._ensureNotAborted(run)
     if (this._fingerprint == null) {
       log(
         'No fingerprint was calculated meaning that the upload cannot be stored in the URL storage.',
@@ -238,9 +257,8 @@ export class BaseUpload {
       log(`Calculated fingerprint: ${this._fingerprint}`)
     }
 
-    if (this._source == null) {
-      this._source = await this.options.fileReader.openFile(this.file, this.options.chunkSize)
-    }
+    this._source = await this._openSource()
+    this._ensureNotAborted(run)
 
     // First, we look at the uploadLengthDeferred option.
     // Next, we check if the caller has supplied a manual upload size.
@@ -264,10 +282,29 @@ export class BaseUpload {
     // If the upload was configured to use multiple requests or if we resume from
     // an upload which used multiple requests, we start a parallel upload.
     if (this.options.parallelUploads > 1 || this._parallelUploadUrls != null) {
-      await this._startParallelUpload()
+      await this._startParallelUpload(run)
     } else {
-      await this._startSingleUpload()
+      await this._startSingleUpload(run)
     }
+  }
+
+  /**
+   * Open the source once and share it between all runs, even if the upload is aborted in the
+   * meantime. Opening can consume the input, so it might not be possible to open it again.
+   * Only if opening failed, the next call tries it again.
+   *
+   * @api private
+   */
+  private _openSource(): Promise<FileSource> {
+    if (this._sourcePromise == null) {
+      this._sourcePromise = Promise.resolve()
+        .then(() => this.options.fileReader.openFile(this.file, this.options.chunkSize))
+        .catch((err) => {
+          this._sourcePromise = undefined
+          throw err
+        })
+    }
+    return this._sourcePromise
   }
 
   /**
@@ -276,7 +313,7 @@ export class BaseUpload {
    *
    * @api private
    */
-  private async _startParallelUpload(): Promise<void> {
+  private async _startParallelUpload(run: number): Promise<void> {
     const totalSize = this._size
     let totalProgress = 0
     this._parallelUploads = []
@@ -311,6 +348,8 @@ export class BaseUpload {
 
       // @ts-expect-error We know that `_source` is not null here.
       const { value } = await this._source.slice(part.start, part.end)
+      if (run !== this._abortCount) this._source?.closeSlice?.(value)
+      this._ensureNotAborted(run)
 
       return new Promise<void>((resolve, reject) => {
         // Merge with the user supplied options but overwrite some values.
@@ -333,8 +372,14 @@ export class BaseUpload {
             'Upload-Concat': 'partial',
           },
           // Reject or resolve the promise if the upload errors or completes.
-          onSuccess: resolve,
-          onError: reject,
+          onSuccess: () => {
+            this._source?.closeSlice?.(value)
+            resolve()
+          },
+          onError: (err: Error) => {
+            this._source?.closeSlice?.(value)
+            reject(err)
+          },
           // Based in the progress for this partial upload, calculate the progress
           // for the entire final upload.
           onProgress: (newPartProgress: number) => {
@@ -376,6 +421,7 @@ export class BaseUpload {
     // Wait until all partial uploads are finished and we can send the POST request for
     // creating the final upload.
     await Promise.all(uploads)
+    this._ensureNotAborted(run)
 
     if (this.options.endpoint == null) {
       throw new Error('tus: Expected options.endpoint to be set')
@@ -425,28 +471,23 @@ export class BaseUpload {
    *
    * @api private
    */
-  private async _startSingleUpload(): Promise<void> {
-    // Reset the aborted flag when the upload is started or else the
-    // _performUpload will stop before sending a request if the upload has been
-    // aborted previously.
-    this._aborted = false
-
+  private async _startSingleUpload(run: number): Promise<void> {
     // The upload had been started previously and we should reuse this URL.
     if (this.url != null) {
       log(`Resuming upload from previous URL: ${this.url}`)
-      return await this._resumeUpload()
+      return await this._resumeUpload(run)
     }
 
     // A URL has manually been specified, so we try to resume
     if (this.options.uploadUrl != null) {
       log(`Resuming upload from provided URL: ${this.options.uploadUrl}`)
       this.url = this.options.uploadUrl
-      return await this._resumeUpload()
+      return await this._resumeUpload(run)
     }
 
     // An upload has not started for the file yet, so we start a new one
     log('Creating a new upload')
-    return await this._createUpload()
+    return await this._createUpload(run)
   }
 
   /**
@@ -460,26 +501,32 @@ export class BaseUpload {
    * @return {Promise} The Promise will be resolved/rejected when the requests finish.
    */
   async abort(shouldTerminate = false): Promise<void> {
-    // Set the aborted flag before any `await`s, so no new requests are started.
-    this._aborted = true
+    // Mark current runs as aborted before any `await`s, so no new requests are started.
+    this._abortCount++
+
+    // Stop any timeout used for initiating a retry.
+    if (this._retryTimeout != null) {
+      clearTimeout(this._retryTimeout)
+      this._retryTimeout = undefined
+    }
 
     // Stop any parallel partial uploads, that have been started in _startParallelUploads.
+    // Abort all of them at once, so none continues while another one is being terminated.
     if (this._parallelUploads != null) {
-      for (const upload of this._parallelUploads) {
-        await upload.abort(shouldTerminate)
-      }
+      await Promise.all(
+        this._parallelUploads.map((upload) => {
+          const aborted = upload.abort(shouldTerminate)
+          // The next start creates new parts, so the slice of this part is not needed anymore.
+          this._source?.closeSlice?.(upload.file)
+          return aborted
+        }),
+      )
     }
 
     // Stop any current running request.
     if (this._req != null) {
       await this._req.abort()
       // Note: We do not close the file source here, so the user can resume in the future.
-    }
-
-    // Stop any timeout used for initiating a retry.
-    if (this._retryTimeout != null) {
-      clearTimeout(this._retryTimeout)
-      this._retryTimeout = undefined
     }
 
     if (shouldTerminate && this.url != null) {
@@ -490,9 +537,6 @@ export class BaseUpload {
   }
 
   private _emitError(err: Error): void {
-    // Do not emit errors, e.g. from aborted HTTP requests, if the upload has been stopped.
-    if (this._aborted) return
-
     if (typeof this.options.onError === 'function') {
       this.options.onError(err)
     } else {
@@ -500,9 +544,9 @@ export class BaseUpload {
     }
   }
 
-  private _retryOrEmitError(err: Error): void {
-    // Do not retry if explicitly aborted
-    if (this._aborted) return
+  private _retryOrEmitError(run: number, err: Error): void {
+    // Do not retry or emit errors, e.g. from aborted HTTP requests, if explicitly aborted
+    if (run !== this._abortCount) return
 
     // Check if we should retry, when enabled, before sending the error to the user.
     if (this.options.retryDelays != null) {
@@ -514,7 +558,11 @@ export class BaseUpload {
         this._retryAttempt = 0
       }
 
-      if (shouldRetry(err, this._retryAttempt, this.options)) {
+      const retry = shouldRetry(err, this._retryAttempt, this.options)
+      // The upload may have been aborted inside the onShouldRetry callback.
+      if (run !== this._abortCount) return
+
+      if (retry) {
         const delay = this.options.retryDelays[this._retryAttempt++]
 
         this._offsetBeforeRetry = this._offset
@@ -588,7 +636,7 @@ export class BaseUpload {
    *
    * @api private
    */
-  private async _createUpload(): Promise<void> {
+  private async _createUpload(run: number): Promise<void> {
     if (!this.options.endpoint) {
       throw new Error('tus: unable to create upload because no endpoint is provided')
     }
@@ -614,7 +662,7 @@ export class BaseUpload {
     try {
       if (this.options.uploadDataDuringCreation && !this._uploadLengthDeferred) {
         this._offset = 0
-        res = await this._addChunkToRequest(req)
+        res = await this._addChunkToRequest(run, req)
       } else {
         if (
           this.options.protocol === PROTOCOL_IETF_DRAFT_03 ||
@@ -628,6 +676,8 @@ export class BaseUpload {
       if (!(err instanceof Error)) {
         throw new Error(`tus: value thrown that is not an error: ${err}`)
       }
+
+      if (err instanceof UploadSizeError) throw err
 
       throw new DetailedError('tus: failed to create upload', err, req, undefined)
     }
@@ -645,6 +695,8 @@ export class BaseUpload {
       throw new Error('tus: Expected options.endpoint to be set')
     }
 
+    // Even if aborted in the meantime, keep the URL for resuming, unless another run set one.
+    if (this.url != null) this._ensureNotAborted(run)
     this.url = resolveUrl(this.options.endpoint, location)
     log(`Created upload at ${this.url}`)
 
@@ -660,12 +712,13 @@ export class BaseUpload {
     }
 
     await this._saveUploadInUrlStorage()
+    this._ensureNotAborted(run)
 
     if (this.options.uploadDataDuringCreation) {
-      await this._handleUploadResponse(req, res)
+      await this._handleUploadResponse(run, req, res)
     } else {
       this._offset = 0
-      await this._performUpload()
+      await this._performUpload(run)
     }
   }
 
@@ -676,7 +729,7 @@ export class BaseUpload {
    *
    * @api private
    */
-  private async _resumeUpload(): Promise<void> {
+  private async _resumeUpload(run: number): Promise<void> {
     if (this.url == null) {
       throw new Error('tus: Expected url to be set')
     }
@@ -692,6 +745,7 @@ export class BaseUpload {
 
       throw new DetailedError('tus: failed to resume upload', err, req, undefined)
     }
+    this._ensureNotAborted(run)
 
     const status = res.getStatus()
     if (!inStatusCategory(status, 200)) {
@@ -708,6 +762,7 @@ export class BaseUpload {
         // Remove stored fingerprint and corresponding endpoint,
         // on client errors since the file can not be found
         await this._removeFromUrlStorage()
+        this._ensureNotAborted(run)
       }
 
       if (!this.options.endpoint) {
@@ -722,7 +777,7 @@ export class BaseUpload {
 
       // Try to create a new upload
       this.url = null
-      await this._createUpload()
+      await this._createUpload(run)
     }
 
     const offsetStr = res.getHeader('Upload-Offset')
@@ -752,6 +807,7 @@ export class BaseUpload {
     }
 
     await this._saveUploadInUrlStorage()
+    this._ensureNotAborted(run)
 
     // Upload has already been completed and we do not need to send additional
     // data to the server
@@ -762,7 +818,7 @@ export class BaseUpload {
     }
 
     this._offset = offset
-    await this._performUpload()
+    await this._performUpload(run)
   }
 
   /**
@@ -772,11 +828,11 @@ export class BaseUpload {
    *
    * @api private
    */
-  private async _performUpload(): Promise<void> {
+  private async _performUpload(run: number): Promise<void> {
     // If the upload has been aborted, we will not send the next PATCH request.
     // This is important if the abort method was called during a callback, such
     // as onChunkComplete or onProgress.
-    if (this._aborted) {
+    if (run !== this._abortCount) {
       return
     }
 
@@ -799,16 +855,18 @@ export class BaseUpload {
 
     let res: HttpResponse
     try {
-      res = await this._addChunkToRequest(req)
+      res = await this._addChunkToRequest(run, req)
     } catch (err) {
       // Don't emit an error if the upload was aborted manually
-      if (this._aborted) {
+      if (run !== this._abortCount) {
         return
       }
 
       if (!(err instanceof Error)) {
         throw new Error(`tus: value thrown that is not an error: ${err}`)
       }
+
+      if (err instanceof UploadSizeError) throw err
 
       throw new DetailedError(
         `tus: failed to upload chunk at offset ${this._offset}`,
@@ -817,12 +875,13 @@ export class BaseUpload {
         undefined,
       )
     }
+    this._ensureNotAborted(run)
 
     if (!inStatusCategory(res.getStatus(), 200)) {
       throw new DetailedError('tus: unexpected response while uploading chunk', undefined, req, res)
     }
 
-    await this._handleUploadResponse(req, res)
+    await this._handleUploadResponse(run, req, res)
   }
 
   /**
@@ -831,7 +890,7 @@ export class BaseUpload {
    *
    * @api private
    */
-  private async _addChunkToRequest(req: HttpRequest): Promise<HttpResponse> {
+  private async _addChunkToRequest(run: number, req: HttpRequest): Promise<HttpResponse> {
     const start = this._offset
     let end = this._offset + this.options.chunkSize
 
@@ -857,9 +916,29 @@ export class BaseUpload {
       end = this._size
     }
 
-    // TODO: What happens if abort is called during slice?
     // @ts-expect-error _source is set here
-    const { value, size, done } = await this._source.slice(start, end)
+    const slice: SliceResult = await this._source.slice(start, end)
+    try {
+      return await this._sendSlice(run, req, slice)
+    } catch (err) {
+      // The slice was not sent (completely) and the next attempt requests a new one.
+      this._source?.closeSlice?.(slice.value)
+      throw err
+    }
+  }
+
+  /**
+   * _sendSlice validates a slice from the source and sends it using the supplied request object.
+   *
+   * @api private
+   */
+  private async _sendSlice(
+    run: number,
+    req: HttpRequest,
+    { value, size, done, bufferedEnd }: SliceResult,
+  ): Promise<HttpResponse> {
+    // If aborted in the meantime, the source keeps the data available for the next run.
+    this._ensureNotAborted(run)
     const sizeOfValue = size ?? 0
 
     // If the upload length is deferred, the upload size was not specified during
@@ -883,6 +962,22 @@ export class BaseUpload {
       )
     }
 
+    // A stream in object mode can return more data than requested. If that exceeds the upload
+    // size, sending only a part of it would report success for truncated data.
+    // This compares with the option instead of `_size`, which is not used as the limit if the
+    // server reports that the length is deferred.
+    const { uploadSize, uploadLengthDeferred } = this.options
+    if (
+      !uploadLengthDeferred &&
+      uploadSize != null &&
+      bufferedEnd != null &&
+      bufferedEnd > uploadSize
+    ) {
+      throw new UploadSizeError(
+        `tus: upload was configured with a size of ${uploadSize} bytes, but the source provided at least ${bufferedEnd} bytes`,
+      )
+    }
+
     if (value == null) {
       return await this._sendRequest(req)
     }
@@ -894,6 +989,8 @@ export class BaseUpload {
       req.setHeader('Upload-Complete', done ? '?1' : '?0')
     }
     this._emitProgress(this._offset, this._size)
+    // If onProgress called `abort`, the request must not be sent anymore.
+    this._ensureNotAborted(run)
     return await this._sendRequest(req, value)
   }
 
@@ -903,7 +1000,11 @@ export class BaseUpload {
    *
    * @api private
    */
-  private async _handleUploadResponse(req: HttpRequest, res: HttpResponse): Promise<void> {
+  private async _handleUploadResponse(
+    run: number,
+    req: HttpRequest,
+    res: HttpResponse,
+  ): Promise<void> {
     // TODO: || '' is not very good.
     const offset = Number.parseInt(res.getHeader('Upload-Offset') || '', 10)
     if (Number.isNaN(offset)) {
@@ -922,7 +1023,7 @@ export class BaseUpload {
       return
     }
 
-    await this._performUpload()
+    await this._performUpload(run)
   }
 
   /**
@@ -996,6 +1097,12 @@ export class BaseUpload {
     return sendRequest(req, body, this.options)
   }
 }
+
+/**
+ * The source provided more data than the `uploadSize` option allows. Retrying cannot resolve this,
+ * so this error must not be turned into a DetailedError, which is retried.
+ */
+class UploadSizeError extends Error {}
 
 function encodeMetadata(metadata: Record<string, string>): string {
   return Object.entries(metadata)
