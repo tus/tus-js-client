@@ -280,7 +280,7 @@ export class BaseUpload {
     // If the upload was configured to use multiple requests or if we resume from
     // an upload which used multiple requests, we start a parallel upload.
     if (this.options.parallelUploads > 1 || this._parallelUploadUrls != null) {
-      await this._startParallelUpload()
+      await this._startParallelUpload(run)
     } else {
       await this._startSingleUpload(run)
     }
@@ -292,7 +292,7 @@ export class BaseUpload {
    *
    * @api private
    */
-  private async _startParallelUpload(): Promise<void> {
+  private async _startParallelUpload(run: number): Promise<void> {
     const totalSize = this._size
     let totalProgress = 0
     this._parallelUploads = []
@@ -327,6 +327,7 @@ export class BaseUpload {
 
       // @ts-expect-error We know that `_source` is not null here.
       const { value } = await this._source.slice(part.start, part.end)
+      this._ensureNotAborted(run)
 
       return new Promise<void>((resolve, reject) => {
         // Merge with the user supplied options but overwrite some values.
@@ -392,6 +393,7 @@ export class BaseUpload {
     // Wait until all partial uploads are finished and we can send the POST request for
     // creating the final upload.
     await Promise.all(uploads)
+    this._ensureNotAborted(run)
 
     if (this.options.endpoint == null) {
       throw new Error('tus: Expected options.endpoint to be set')
@@ -474,23 +476,22 @@ export class BaseUpload {
     // Mark current runs as aborted before any `await`s, so no new requests are started.
     this._abortCount++
 
+    // Stop any timeout used for initiating a retry.
+    if (this._retryTimeout != null) {
+      clearTimeout(this._retryTimeout)
+      this._retryTimeout = undefined
+    }
+
     // Stop any parallel partial uploads, that have been started in _startParallelUploads.
+    // Abort all of them at once, so none continues while another one is being terminated.
     if (this._parallelUploads != null) {
-      for (const upload of this._parallelUploads) {
-        await upload.abort(shouldTerminate)
-      }
+      await Promise.all(this._parallelUploads.map((upload) => upload.abort(shouldTerminate)))
     }
 
     // Stop any current running request.
     if (this._req != null) {
       await this._req.abort()
       // Note: We do not close the file source here, so the user can resume in the future.
-    }
-
-    // Stop any timeout used for initiating a retry.
-    if (this._retryTimeout != null) {
-      clearTimeout(this._retryTimeout)
-      this._retryTimeout = undefined
     }
 
     if (shouldTerminate && this.url != null) {
@@ -934,6 +935,8 @@ export class BaseUpload {
       req.setHeader('Upload-Complete', done ? '?1' : '?0')
     }
     this._emitProgress(this._offset, this._size)
+    // If onProgress called `abort`, the request must not be sent anymore.
+    this._ensureNotAborted(run)
     return await this._sendRequest(req, value)
   }
 

@@ -1317,6 +1317,83 @@ describe('tus', () => {
       upload.abort()
     })
 
+    // `abort` can be called between any two steps of an upload, so try many moments.
+    for (const { desc, pause, respondWith } of [
+      { desc: 'starting', pause: false },
+      { desc: 'resuming', pause: true },
+      { desc: 'the offset was received', pause: true, respondWith: { status: 200 } },
+      { desc: 'the upload was not found', pause: true, respondWith: { status: 404 } },
+    ]) {
+      it(`should not send requests when aborted shortly after ${desc}`, async () => {
+        const abortAfter = async (microtasks) => {
+          const testStack = new TestHttpStack()
+          const upload = new Upload(getBlob('hello world'), {
+            httpStack: testStack,
+            endpoint: 'http://tus.io/files/',
+          })
+          upload.start()
+
+          if (pause) {
+            const req = await testStack.nextRequest()
+            req.respondWith({ status: 201, responseHeaders: { Location: '/files/foo' } })
+            expect((await testStack.nextRequest()).method).toBe('PATCH')
+            upload.abort()
+            await wait(10)
+            upload.start()
+          }
+          if (respondWith) {
+            const req = await testStack.nextRequest()
+            expect(req.method).toBe('HEAD')
+            const responseHeaders = { 'Upload-Offset': 0, 'Upload-Length': 11 }
+            req.respondWith({ ...respondWith, responseHeaders })
+          }
+
+          for (let i = 0; i < microtasks; i++) await null
+          upload.abort()
+
+          // Ignore requests that were sent before aborting.
+          testStack._pendingRequests.length = 0
+          await wait(20)
+          return testStack._pendingRequests.map((req) => `${req.method} after ${microtasks}`)
+        }
+
+        const runs = Array.from({ length: 31 }, (_, microtasks) => abortAfter(microtasks))
+        expect((await Promise.all(runs)).flat()).toEqual([])
+      })
+    }
+
+    it('should not retry while waiting for a request to be aborted', async () => {
+      const testStack = new TestHttpStack()
+      const upload = new Upload(getBlob('hello world'), {
+        httpStack: testStack,
+        endpoint: 'http://tus.io/files/',
+        retryDelays: [20],
+      })
+      upload.start()
+
+      const req = await testStack.nextRequest()
+      req.abort = () => wait(60)
+      req.respondWith({ status: 500 })
+      await wait(5)
+      upload.abort()
+      expect(await Promise.race([testStack.nextRequest(), wait(100)])).toBe('timed out')
+    })
+
+    it('should not send a request when aborted in onProgress', async () => {
+      const testStack = new TestHttpStack()
+      const upload = new Upload(getBlob('hello world'), {
+        httpStack: testStack,
+        endpoint: 'http://tus.io/files/',
+        onProgress: () => upload.abort(),
+      })
+      upload.start()
+
+      const req = await testStack.nextRequest()
+      expect(req.method).toBe('POST')
+      req.respondWith({ status: 201, responseHeaders: { Location: '/files/foo' } })
+      expect(await Promise.race([testStack.nextRequest(), wait(50)])).toBe('timed out')
+    })
+
     it('should reset the attempt counter if an upload proceeds', async () => {
       const testStack = new TestHttpStack()
       const file = getBlob('hello world')

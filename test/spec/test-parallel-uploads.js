@@ -578,5 +578,48 @@ describe('tus', () => {
       expect(options.onProgress).toHaveBeenCalledWith(5, 11)
       expect(options.onProgress).toHaveBeenCalledWith(11, 11)
     })
+
+    // `abort` can be called between any two steps of an upload, so try many moments.
+    for (const { desc, uploadParts } of [
+      { desc: 'starting', uploadParts: false },
+      { desc: 'the parts were uploaded', uploadParts: true },
+    ]) {
+      it(`should not send requests when aborted shortly after ${desc}`, async () => {
+        const abortAfter = async (microtasks) => {
+          const testStack = new TestHttpStack()
+          const upload = new Upload(getBlob('hello world'), {
+            httpStack: testStack,
+            parallelUploads: 2,
+            endpoint: 'https://tus.io/uploads',
+          })
+          upload.start()
+
+          if (uploadParts) {
+            for (const part of [1, 2]) {
+              const req = await testStack.nextRequest()
+              expect(req.method).toBe('POST')
+              req.respondWith({ status: 201, responseHeaders: { Location: `/uploads/${part}` } })
+            }
+            const patches = [await testStack.nextRequest(), await testStack.nextRequest()]
+            for (const req of patches) {
+              expect(req.method).toBe('PATCH')
+              const size = req.url.endsWith('1') ? 5 : 6
+              req.respondWith({ status: 204, responseHeaders: { 'Upload-Offset': size } })
+            }
+          }
+
+          for (let i = 0; i < microtasks; i++) await null
+          upload.abort()
+
+          // Ignore requests that were sent before aborting.
+          testStack._pendingRequests.length = 0
+          await wait(20)
+          return testStack._pendingRequests.map((req) => `${req.method} after ${microtasks}`)
+        }
+
+        const runs = Array.from({ length: 31 }, (_, microtasks) => abortAfter(microtasks))
+        expect((await Promise.all(runs)).flat()).toEqual([])
+      })
+    }
   })
 })

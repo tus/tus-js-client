@@ -265,6 +265,8 @@ export class TestRequest {
 
     if (body) {
       this.bodySize = await getBodySize(body)
+      // The request was sent before it was aborted, so do not report it as a new one.
+      if (this._aborted) return this._requestPromise
 
       this._onProgress(0)
       this._onProgress(this.bodySize)
@@ -276,7 +278,9 @@ export class TestRequest {
 
   abort() {
     // Like in the real HTTP stacks, aborting has no effect if the request was not sent yet.
-    if (this._sent) this._rejectRequest(new Error('request aborted'))
+    if (!this._sent) return
+    this._aborted = true
+    this._rejectRequest(new Error('request aborted'))
   }
 
   getUnderlyingObject() {
