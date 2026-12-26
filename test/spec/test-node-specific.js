@@ -517,7 +517,14 @@ describe('tus', () => {
             }
             const options = {
               httpStack: new TestHttpStack(),
-              fileReader: { openFile: async () => ({ size: 5 * parallelUploads, slice, close() {} }) },
+              fileReader: {
+                // The parts of a parallel upload are opened as well.
+                openFile: async (input) => ({
+                  size: slices.includes(input) ? 5 : 5 * parallelUploads,
+                  slice,
+                  close() {},
+                }),
+              },
               parallelUploads,
               endpoint: '/uploads',
               uploadDataDuringCreation: true,
