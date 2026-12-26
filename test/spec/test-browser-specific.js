@@ -1,5 +1,10 @@
 const assertUrlStorage = require('./helpers/assertUrlStorage')
-const { TestHttpStack, waitableFunction, wait } = require('./helpers/utils')
+const {
+  assertPauseWhileReading,
+  TestHttpStack,
+  waitableFunction,
+  wait,
+} = require('./helpers/utils')
 const tus = require('../..')
 
 describe('tus', () => {
@@ -343,6 +348,33 @@ describe('tus', () => {
 
       it('should read multiple times from the reader', async () => {
         await assertReaderUpload({ chunkSize: 100, readSize: 6 })
+      })
+
+      it('should not lose data when paused while waiting for the reader', async () => {
+        let controller
+        const input = new ReadableStream({
+          start(c) {
+            controller = c
+          },
+        })
+        const testStack = new TestHttpStack()
+        const options = {
+          httpStack: testStack,
+          endpoint: 'http://tus.io/uploads',
+          chunkSize: 5,
+          uploadSize: 10,
+          onSuccess: waitableFunction('onSuccess'),
+          onError: waitableFunction('onError'),
+        }
+
+        const upload = new tus.Upload(input.getReader(), options)
+        await assertPauseWhileReading(upload, testStack, (data) =>
+          controller.enqueue(new TextEncoder().encode(data)),
+        )
+
+        await options.onSuccess.toBeCalled
+        expect(options.onSuccess).toHaveBeenCalledTimes(1)
+        expect(options.onError).not.toHaveBeenCalled()
       })
 
       it('should use multiple PATCH requests', async () => {
