@@ -1,4 +1,4 @@
-import { isSupported, Upload } from 'tus-js-client'
+import { defaultOptions, isSupported, Upload } from 'tus-js-client'
 import { getBlob, TestHttpStack, TestResponse, wait, waitableFunction } from './helpers/utils.js'
 
 // Uncomment to enable debug log from tus-js-client
@@ -1237,6 +1237,83 @@ describe('tus', () => {
       expect(options.onError).not.toHaveBeenCalled()
       expect(result).toBe('timed out')
     })
+
+    for (const moment of ['while', 'after']) {
+      it(`should keep the source when aborted during opening and restarted ${moment} that`, async () => {
+        // If the input can only be read once, it must not be opened again.
+        let finishOpening
+        const openFile = jasmine.createSpy('openFile').and.callFake(async (file, chunkSize) => {
+          await new Promise((resolve) => {
+            finishOpening = resolve
+          })
+          return defaultOptions.fileReader.openFile(file, chunkSize)
+        })
+        const testStack = new TestHttpStack()
+        const options = {
+          httpStack: testStack,
+          fileReader: { openFile },
+          endpoint: 'http://tus.io/files/',
+          onSuccess: waitableFunction('onSuccess'),
+        }
+
+        const upload = new Upload(getBlob('hello world'), options)
+        upload.start()
+        await wait(10)
+        upload.abort()
+        if (moment === 'after') {
+          finishOpening()
+          await wait(10)
+        }
+        upload.start()
+        await wait(10)
+        finishOpening()
+
+        let req = await Promise.race([testStack.nextRequest(), wait(200)])
+        expect(req).not.toBe('timed out')
+        expect(openFile).toHaveBeenCalledTimes(1)
+        expect(req.method).toBe('POST')
+        req.respondWith({ status: 201, responseHeaders: { Location: '/files/foo' } })
+
+        req = await testStack.nextRequest()
+        expect(req.method).toBe('PATCH')
+        req.respondWith({ status: 204, responseHeaders: { 'Upload-Offset': 11 } })
+        await options.onSuccess.toBeCalled()
+      })
+    }
+
+    for (const aborted of [false, true]) {
+      it(`should open the source again if opening failed (aborted: ${aborted})`, async () => {
+        const results = [
+          () => {
+            throw new Error('thrown')
+          },
+          () => wait(10).then(() => Promise.reject(new Error('rejected'))),
+          (...args) => defaultOptions.fileReader.openFile(...args),
+        ]
+        const testStack = new TestHttpStack()
+        const onError = jasmine.createSpy('onError')
+        const upload = new Upload(getBlob('hello world'), {
+          httpStack: testStack,
+          fileReader: { openFile: (...args) => results.shift()(...args) },
+          endpoint: 'http://tus.io/files/',
+          onError,
+        })
+
+        for (let i = 0; i < 2; i++) {
+          upload.start()
+          await wait(5)
+          if (aborted) upload.abort()
+          await wait(20)
+        }
+        expect(onError.calls.allArgs().map(([err]) => err.message)).toEqual(
+          aborted ? ['thrown'] : ['thrown', 'rejected'],
+        )
+
+        upload.start()
+        const req = await Promise.race([testStack.nextRequest(), wait(200)])
+        expect(req.method).toBe('POST')
+      })
+    }
 
     it('should only run once when aborted and restarted right after starting', async () => {
       const testStack = new TestHttpStack()

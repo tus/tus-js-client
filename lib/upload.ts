@@ -92,6 +92,9 @@ export class BaseUpload {
   // content allowing us to easily handle Files, Blobs, Buffers and Streams.
   private _source?: FileSource
 
+  // The Promise for the Source object from the first `openFile` call (see _openSource).
+  private _sourcePromise?: Promise<FileSource>
+
   // The current count of attempts which have been made. Zero indicates none.
   private _retryAttempt = 0
 
@@ -254,10 +257,8 @@ export class BaseUpload {
       log(`Calculated fingerprint: ${this._fingerprint}`)
     }
 
-    if (this._source == null) {
-      this._source = await this.options.fileReader.openFile(this.file, this.options.chunkSize)
-      this._ensureNotAborted(run)
-    }
+    this._source = await this._openSource()
+    this._ensureNotAborted(run)
 
     // First, we look at the uploadLengthDeferred option.
     // Next, we check if the caller has supplied a manual upload size.
@@ -285,6 +286,25 @@ export class BaseUpload {
     } else {
       await this._startSingleUpload(run)
     }
+  }
+
+  /**
+   * Open the source once and share it between all runs, even if the upload is aborted in the
+   * meantime. Opening can consume the input, so it might not be possible to open it again.
+   * Only if opening failed, the next call tries it again.
+   *
+   * @api private
+   */
+  private _openSource(): Promise<FileSource> {
+    if (this._sourcePromise == null) {
+      this._sourcePromise = Promise.resolve()
+        .then(() => this.options.fileReader.openFile(this.file, this.options.chunkSize))
+        .catch((err) => {
+          this._sourcePromise = undefined
+          throw err
+        })
+    }
+    return this._sourcePromise
   }
 
   /**
