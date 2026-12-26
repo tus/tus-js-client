@@ -12,6 +12,7 @@ import {
   PROTOCOL_IETF_DRAFT_05,
   PROTOCOL_TUS_V1,
   type PreviousUpload,
+  type SliceResult,
   type SliceType,
   type UploadInput,
   type UploadOptions,
@@ -327,6 +328,7 @@ export class BaseUpload {
 
       // @ts-expect-error We know that `_source` is not null here.
       const { value } = await this._source.slice(part.start, part.end)
+      if (run !== this._abortCount) closeSlice(value)
       this._ensureNotAborted(run)
 
       return new Promise<void>((resolve, reject) => {
@@ -350,8 +352,14 @@ export class BaseUpload {
             'Upload-Concat': 'partial',
           },
           // Reject or resolve the promise if the upload errors or completes.
-          onSuccess: resolve,
-          onError: reject,
+          onSuccess: () => {
+            closeSlice(value)
+            resolve()
+          },
+          onError: (err: Error) => {
+            closeSlice(value)
+            reject(err)
+          },
           // Based in the progress for this partial upload, calculate the progress
           // for the entire final upload.
           onProgress: (newPartProgress: number) => {
@@ -485,7 +493,14 @@ export class BaseUpload {
     // Stop any parallel partial uploads, that have been started in _startParallelUploads.
     // Abort all of them at once, so none continues while another one is being terminated.
     if (this._parallelUploads != null) {
-      await Promise.all(this._parallelUploads.map((upload) => upload.abort(shouldTerminate)))
+      await Promise.all(
+        this._parallelUploads.map((upload) => {
+          const aborted = upload.abort(shouldTerminate)
+          // The next start creates new parts, so the slice of this part is not needed anymore.
+          closeSlice(upload.file)
+          return aborted
+        }),
+      )
     }
 
     // Stop any current running request.
@@ -882,7 +897,26 @@ export class BaseUpload {
     }
 
     // @ts-expect-error _source is set here
-    const { value, size, done, bufferedEnd } = await this._source.slice(start, end)
+    const slice: SliceResult = await this._source.slice(start, end)
+    try {
+      return await this._sendSlice(run, req, slice)
+    } catch (err) {
+      // The slice was not sent (completely) and the next attempt requests a new one.
+      closeSlice(slice.value)
+      throw err
+    }
+  }
+
+  /**
+   * _sendSlice validates a slice from the source and sends it using the supplied request object.
+   *
+   * @api private
+   */
+  private async _sendSlice(
+    run: number,
+    req: HttpRequest,
+    { value, size, done, bufferedEnd }: SliceResult,
+  ): Promise<HttpResponse> {
     // If aborted in the meantime, the source keeps the data available for the next run.
     this._ensureNotAborted(run)
     const sizeOfValue = size ?? 0
@@ -1054,6 +1088,17 @@ function encodeMetadata(metadata: Record<string, string>): string {
   return Object.entries(metadata)
     .map(([key, value]) => `${key} ${Base64.encode(String(value))}`)
     .join(',')
+}
+
+/**
+ * Close a slice that is not needed anymore. In Node.js, slices of files are streams, which
+ * keep the file open until they are read completely or destroyed. The source is not affected.
+ *
+ * @api private
+ */
+function closeSlice(value: unknown): void {
+  const stream = value as { destroy?: unknown } | null | undefined
+  if (typeof stream?.destroy === 'function') stream.destroy()
 }
 
 /**

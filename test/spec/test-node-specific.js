@@ -7,7 +7,7 @@ import stream from 'node:stream'
 import { text } from 'node:stream/consumers'
 import intoStream from 'into-stream'
 import temp from 'temp'
-import { canStoreURLs, Upload } from 'tus-js-client'
+import { canStoreURLs, defaultOptions, Upload } from 'tus-js-client'
 import { FileUrlStorage } from 'tus-js-client/node/FileUrlStorage'
 import { NodeHttpStack } from 'tus-js-client/node/NodeHttpStack'
 import { NodeStreamFileSource } from 'tus-js-client/node/sources/NodeStreamFileSource'
@@ -424,6 +424,112 @@ describe('tus', () => {
         expect(err.message).toBe(
           'tus: failed to upload chunk at offset 0, caused by Error: upload was configured with a size of 100 bytes, but the source is done after 11 bytes, originated from request (method: PATCH, url: http://tus.io/uploads/foo, response code: n/a, response text: n/a, request id: n/a)',
         )
+      })
+
+      describe('closing slices', () => {
+        // Slices of a file are streams, which keep the file open until they are read or destroyed.
+        // The returned file reader collects them and calls `onSlice` for each one.
+        function trackSlices(onSlice = () => {}) {
+          const slices = []
+          const fileReader = {
+            async openFile(...args) {
+              const source = await defaultOptions.fileReader.openFile(...args)
+              const slice = source.slice.bind(source)
+              source.slice = async (...range) => {
+                const result = await slice(...range)
+                slices.push(result.value)
+                onSlice()
+                return result
+              }
+              return source
+            },
+          }
+          return { slices, fileReader }
+        }
+
+        for (const parallelUploads of [1, 2]) {
+          for (const moment of ['while slicing', 'in onProgress']) {
+            it(`should close unsent slices when aborted ${moment} (parallelUploads: ${parallelUploads})`, async () => {
+              const path = temp.path()
+              fs.writeFileSync(path, 'hello world')
+
+              let paused = false
+              const pauseAt = (currentMoment) => {
+                if (paused || currentMoment !== moment) return
+                paused = true
+                upload.abort()
+              }
+
+              const testStack = new TestHttpStack()
+              const { slices, fileReader } = trackSlices(() => pauseAt('while slicing'))
+              const options = {
+                httpStack: testStack,
+                fileReader,
+                parallelUploads,
+                endpoint: '/uploads',
+                uploadDataDuringCreation: true,
+                onProgress: () => pauseAt('in onProgress'),
+                onSuccess: waitableFunction('onSuccess'),
+              }
+              const upload = new Upload(fs.createReadStream(path), options)
+              upload.start()
+              await wait(50)
+
+              expect(paused).toBe(true)
+              expect(slices.length).toBeGreaterThan(0)
+              expect(slices.filter((slice) => !slice.destroyed).length).toBe(0)
+
+              // The input itself can still be used for resuming.
+              testStack._pendingRequests.length = 0
+              upload.start()
+              for (let i = 0; i < parallelUploads; i++) {
+                const req = await testStack.nextRequest()
+                expect(req.method).toBe('POST')
+                req.respondWith({
+                  status: 201,
+                  responseHeaders: {
+                    Location: `http://tus.io/uploads/${i}`,
+                    'Upload-Offset': req.requestHeaders['Upload-Length'],
+                  },
+                })
+              }
+              if (parallelUploads > 1) {
+                const req = await testStack.nextRequest()
+                expect(req.requestHeaders['Upload-Concat']).toContain('final;')
+                req.respondWith({
+                  status: 201,
+                  responseHeaders: { Location: 'http://tus.io/uploads/final' },
+                })
+              }
+              await options.onSuccess.toBeCalled()
+            })
+          }
+
+          it(`should close slices if the request cannot be sent (parallelUploads: ${parallelUploads})`, async () => {
+            const path = temp.path()
+            fs.writeFileSync(path, 'hello world')
+
+            const { slices, fileReader } = trackSlices()
+            const options = {
+              httpStack: new TestHttpStack(),
+              fileReader,
+              parallelUploads,
+              endpoint: '/uploads',
+              uploadDataDuringCreation: true,
+              retryDelays: null,
+              onBeforeRequest: () => Promise.reject(new Error('not ready')),
+              onError: waitableFunction('onError'),
+            }
+            const upload = new Upload(fs.createReadStream(path), options)
+            upload.start()
+
+            const err = await options.onError.toBeCalled()
+            expect(err.message).toContain('not ready')
+            await wait(50)
+            expect(slices.length).toBeGreaterThan(0)
+            expect(slices.filter((slice) => !slice.destroyed).length).toBe(0)
+          })
+        }
       })
     })
 
