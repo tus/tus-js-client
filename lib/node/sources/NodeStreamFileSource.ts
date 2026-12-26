@@ -133,7 +133,12 @@ export class NodeStreamFileSource implements FileSource {
 
     const value: Buffer & { size?: number } = buffer.subarray(0, requestedSize)
     const size = value.length
-    return { value, size, done: this._ended && size === buffer.length }
+    return {
+      value,
+      size,
+      done: this._ended && size === buffer.length,
+      bufferedEnd: start + buffer.length,
+    }
   }
 
   close() {

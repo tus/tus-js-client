@@ -126,6 +126,103 @@ describe('tus', () => {
         expect(options.onError).not.toHaveBeenCalled()
       })
 
+      for (const uploadDataDuringCreation of [false, true]) {
+        it(`should throw an error without retrying if an object exceeds uploadSize (uploadDataDuringCreation: ${uploadDataDuringCreation})`, async () => {
+          // In object mode, `read` returns entire chunks, regardless of the requested size.
+          const input = new stream.PassThrough({ objectMode: true })
+          input.write(Buffer.from('hello world'))
+          const testStack = new TestHttpStack()
+          const options = {
+            httpStack: testStack,
+            endpoint: '/uploads',
+            chunkSize: 100,
+            uploadSize: 5,
+            uploadDataDuringCreation,
+            retryDelays: [0],
+            onError: waitableFunction('onError'),
+          }
+
+          const upload = new Upload(input, options)
+          upload.start()
+
+          if (!uploadDataDuringCreation) {
+            const req = await testStack.nextRequest()
+            expect(req.method).toBe('POST')
+            req.respondWith({ status: 201, responseHeaders: { Location: '/uploads/blargh' } })
+          }
+
+          const err = await Promise.race([options.onError.toBeCalled(), testStack.nextRequest()])
+          expect(err).toEqual(
+            new Error(
+              'tus: upload was configured with a size of 5 bytes, but the source provided at least 11 bytes',
+            ),
+          )
+        })
+      }
+
+      for (const chunkSize of [5, 100]) {
+        it(`should throw an error if an object exceeds uploadSize when resuming a deferred upload (chunkSize: ${chunkSize})`, async () => {
+          const input = new stream.PassThrough({ objectMode: true })
+          input.end(Buffer.from('hello world'))
+          const testStack = new TestHttpStack()
+          const options = {
+            httpStack: testStack,
+            uploadUrl: '/uploads/blargh',
+            chunkSize,
+            uploadSize: 5,
+          }
+          const upload = new Upload(input, options)
+
+          // The limit must also be known if the same upload is started again.
+          for (let i = 0; i < 2; i++) {
+            upload.options.onError = waitableFunction('onError')
+            upload.start()
+
+            const req = await testStack.nextRequest()
+            expect(req.method).toBe('HEAD')
+            req.respondWith({
+              status: 200,
+              responseHeaders: { 'Upload-Offset': '0', 'Upload-Defer-Length': '1' },
+            })
+
+            const err = await Promise.race([
+              upload.options.onError.toBeCalled(),
+              testStack.nextRequest(),
+            ])
+            expect(err.message).toBe(
+              'tus: upload was configured with a size of 5 bytes, but the source provided at least 11 bytes',
+            )
+            // Drop the waiting call from the race above.
+            testStack._pendingWaits.length = 0
+          }
+        })
+      }
+
+      it('should only upload uploadSize bytes from a longer stream', async () => {
+        const input = new stream.PassThrough()
+        input.end('hello world')
+        const testStack = new TestHttpStack()
+        const options = {
+          httpStack: testStack,
+          endpoint: '/uploads',
+          chunkSize: 100,
+          uploadSize: 5,
+          onSuccess: waitableFunction('onSuccess'),
+        }
+
+        const upload = new Upload(input, options)
+        upload.start()
+
+        let req = await testStack.nextRequest()
+        req.respondWith({ status: 201, responseHeaders: { Location: '/uploads/blargh' } })
+
+        req = await testStack.nextRequest()
+        expect(req.method).toBe('PATCH')
+        expect(req.body.toString()).toBe('hello')
+        req.respondWith({ status: 204, responseHeaders: { 'Upload-Offset': 5 } })
+        await options.onSuccess.toBeCalled()
+      })
+
       it('should throw an error if the source provides less data than uploadSize', async () => {
         const input = new stream.PassThrough()
         input.end('hello world')
@@ -549,7 +646,7 @@ describe('tus', () => {
       input.end()
 
       const ret = await Promise.race([source.slice(5, 10), wait(200)])
-      expect(ret).toEqual({ value: Buffer.alloc(0), size: 0, done: true })
+      expect(ret).toEqual({ value: Buffer.alloc(0), size: 0, done: true, bufferedEnd: 5 })
     })
 
     it('should keep data if the stream returns more than requested', async () => {

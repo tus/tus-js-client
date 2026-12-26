@@ -641,6 +641,8 @@ export class BaseUpload {
         throw new Error(`tus: value thrown that is not an error: ${err}`)
       }
 
+      if (err instanceof UploadSizeError) throw err
+
       throw new DetailedError('tus: failed to create upload', err, req, undefined)
     }
 
@@ -828,6 +830,8 @@ export class BaseUpload {
         throw new Error(`tus: value thrown that is not an error: ${err}`)
       }
 
+      if (err instanceof UploadSizeError) throw err
+
       throw new DetailedError(
         `tus: failed to upload chunk at offset ${this._offset}`,
         err,
@@ -877,7 +881,7 @@ export class BaseUpload {
     }
 
     // @ts-expect-error _source is set here
-    const { value, size, done } = await this._source.slice(start, end)
+    const { value, size, done, bufferedEnd } = await this._source.slice(start, end)
     // If aborted in the meantime, the source keeps the data available for the next run.
     this._ensureNotAborted(run)
     const sizeOfValue = size ?? 0
@@ -900,6 +904,22 @@ export class BaseUpload {
     if (!this._uploadLengthDeferred && done && newSize !== this._size) {
       throw new Error(
         `upload was configured with a size of ${this._size} bytes, but the source is done after ${newSize} bytes`,
+      )
+    }
+
+    // A stream in object mode can return more data than requested. If that exceeds the upload
+    // size, sending only a part of it would report success for truncated data.
+    // This compares with the option instead of `_size`, which is not used as the limit if the
+    // server reports that the length is deferred.
+    const { uploadSize, uploadLengthDeferred } = this.options
+    if (
+      !uploadLengthDeferred &&
+      uploadSize != null &&
+      bufferedEnd != null &&
+      bufferedEnd > uploadSize
+    ) {
+      throw new UploadSizeError(
+        `tus: upload was configured with a size of ${uploadSize} bytes, but the source provided at least ${bufferedEnd} bytes`,
       )
     }
 
@@ -1020,6 +1040,12 @@ export class BaseUpload {
     return sendRequest(req, body, this.options)
   }
 }
+
+/**
+ * The source provided more data than the `uploadSize` option allows. Retrying cannot resolve this,
+ * so this error must not be turned into a DetailedError, which is retried.
+ */
+class UploadSizeError extends Error {}
 
 function encodeMetadata(metadata: Record<string, string>): string {
   return Object.entries(metadata)

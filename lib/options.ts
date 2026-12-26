@@ -127,6 +127,7 @@ export type SliceResult =
       done: true
       value: null
       size: null
+      bufferedEnd?: undefined
     }
   | {
       done: boolean
@@ -136,6 +137,9 @@ export type SliceResult =
       // Should size be returned by the HTTP stack based on the number of uploaded bytes?
       // It would make sense since it likely already counts progress.
       size: number
+      // The position up to which data has already been read from the input. Only provided by
+      // sources that can read more data than requested, e.g. streams in object mode.
+      bufferedEnd?: number
     }
 
 export interface HttpStack {
