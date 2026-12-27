@@ -533,7 +533,9 @@ describe('tus', () => {
     it('should not resume a finished upload', async () => {
       const testStack = new TestHttpStack()
       const file = getBlob('hello world')
+      const close = jasmine.createSpy('close')
       const options = {
+        fileReader: { openFile: async () => ({ size: file.size, close }) },
         httpStack: testStack,
         endpoint: 'http://tus.io/uploads',
         onProgress() {},
@@ -562,6 +564,10 @@ describe('tus', () => {
 
       expect(options.onProgress).toHaveBeenCalledWith(11, 11)
       expect(options.onSuccess).toHaveBeenCalled()
+
+      // The source is closed after the success callback returns.
+      await wait(0)
+      expect(close).toHaveBeenCalledTimes(1)
     })
 
     it('should resume an upload from a specified url', async () => {
