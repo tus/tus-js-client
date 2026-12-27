@@ -419,6 +419,68 @@ describe('tus', () => {
       expect(req.getUnderlyingObject().agent).not.toBe(https.globalAgent)
     })
 
+    describe('when the connection closes during a response body', () => {
+      let server
+
+      // Closing the server here also cleans up if a test times out.
+      afterEach(() => server.close())
+
+      async function startServer(handler) {
+        server = http.createServer(handler)
+        server.listen(0, '127.0.0.1')
+        await once(server, 'listening')
+        return `http://127.0.0.1:${server.address().port}`
+      }
+
+      for (const [framing, headers] of [
+        ['Content-Length', { 'Content-Length': '10' }],
+        ['chunked', { 'Transfer-Encoding': 'chunked' }],
+      ]) {
+        it(`should reject the request (${framing})`, async () => {
+          const url = await startServer((req, res) => {
+            res.writeHead(200, headers)
+            res.write('abc', () => req.socket.end())
+          })
+
+          const req = new NodeHttpStack().createRequest('POST', url)
+          await expectAsync(req.send()).toBeRejectedWithError('aborted')
+        }, 2000)
+      }
+
+      it('should resume the upload after a PATCH request', async () => {
+        const methods = []
+        let received = ''
+        const url = await startServer(async (req, res) => {
+          methods.push(req.method)
+          received += await text(req)
+
+          if (req.method === 'POST') {
+            res.writeHead(201, { Location: '/uploads/foo' })
+            res.end()
+          } else if (req.method === 'HEAD') {
+            res.writeHead(200, { 'Upload-Offset': received.length, 'Upload-Length': '11' })
+            res.end()
+          } else {
+            res.writeHead(200, { 'Upload-Offset': received.length, 'Content-Length': '10' })
+            res.write('abc', () => req.socket.end())
+          }
+        })
+
+        const options = {
+          httpStack: new NodeHttpStack(),
+          endpoint: `${url}/uploads`,
+          chunkSize: 7,
+          retryDelays: [0],
+          onSuccess: waitableFunction('onSuccess'),
+        }
+        new Upload(Buffer.from('hello world'), options).start()
+        await options.onSuccess.toBeCalled()
+
+        expect(methods).toEqual(['POST', 'PATCH', 'HEAD', 'PATCH', 'HEAD'])
+        expect(received).toBe('hello world')
+      }, 2000)
+    })
+
     it('should emit progress events when sending a Buffer', async () => {
       // Start a simple HTTP server on a random port that accepts POST requests.
       const server = http.createServer((req, res) => {

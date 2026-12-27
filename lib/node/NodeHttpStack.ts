@@ -119,6 +119,12 @@ class Request implements HttpRequest {
           const responseText = Buffer.concat(resChunks).toString('utf8')
           resolve(new Response(res, responseText))
         })
+
+        // If the connection is closed before the response body is complete, the error
+        // is only emitted on the response and neither `end` nor the request's `error` follow.
+        res.on('error', (err) => {
+          reject(err)
+        })
       })
 
       req.on('error', (err) => {
