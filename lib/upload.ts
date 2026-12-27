@@ -758,6 +758,7 @@ export class BaseUpload {
     if (offset === length) {
       this._emitProgress(length, length)
       await this._emitSuccess(res)
+      if (this._source) this._source.close()
       return
     }
 
