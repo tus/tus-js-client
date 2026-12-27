@@ -6,9 +6,10 @@ const http = require('http')
 const crypto = require('crypto')
 const intoStream = require('into-stream')
 const { once } = require('events')
+const { text } = require('stream/consumers')
 const tus = require('../..')
 const assertUrlStorage = require('./helpers/assertUrlStorage')
-const { TestHttpStack, waitableFunction } = require('./helpers/utils')
+const { TestHttpStack, wait, waitableFunction } = require('./helpers/utils')
 
 describe('tus', () => {
   describe('#canStoreURLs', () => {
@@ -400,6 +401,114 @@ describe('tus', () => {
       await req.send()
       expect(req.getUnderlyingObject().agent).toBe(customAgent)
       expect(req.getUnderlyingObject().agent).not.toBe(https.globalAgent)
+    })
+
+    describe('when the connection closes during a response body', () => {
+      let server
+
+      // Closing the server here also cleans up if a test times out.
+      afterEach(() => server.close())
+
+      async function startServer(handler) {
+        server = http.createServer(handler)
+        server.listen(0, '127.0.0.1')
+        await once(server, 'listening')
+        return `http://127.0.0.1:${server.address().port}`
+      }
+
+      for (const [framing, headers] of [
+        ['Content-Length', { 'Content-Length': '10' }],
+        ['chunked', { 'Transfer-Encoding': 'chunked' }],
+      ]) {
+        it(`should reject the request (${framing})`, async () => {
+          const url = await startServer((req, res) => {
+            res.writeHead(200, headers)
+            res.write('abc', () => req.socket.end())
+          })
+
+          const req = new tus.DefaultHttpStack().createRequest('POST', url)
+          await expectAsync(req.send()).toBeRejectedWithError('aborted')
+        }, 2000)
+      }
+
+      it('should resume the upload after a PATCH request', async () => {
+        const methods = []
+        let received = ''
+        const url = await startServer(async (req, res) => {
+          methods.push(req.method)
+          received += await text(req)
+
+          if (req.method === 'POST') {
+            res.writeHead(201, { Location: '/uploads/foo' })
+            res.end()
+          } else if (req.method === 'HEAD') {
+            res.writeHead(200, { 'Upload-Offset': received.length, 'Upload-Length': '11' })
+            res.end()
+          } else {
+            res.writeHead(200, { 'Upload-Offset': received.length, 'Content-Length': '10' })
+            res.write('abc', () => req.socket.end())
+          }
+        })
+
+        const options = {
+          httpStack: new tus.DefaultHttpStack(),
+          endpoint: `${url}/uploads`,
+          chunkSize: 7,
+          retryDelays: [0],
+          onSuccess: waitableFunction('onSuccess'),
+        }
+        new tus.Upload(Buffer.from('hello world'), options).start()
+        await options.onSuccess.toBeCalled
+
+        expect(methods).toEqual(['POST', 'PATCH', 'HEAD', 'PATCH', 'HEAD'])
+        expect(received).toBe('hello world')
+      }, 2000)
+
+      it('should not retry if the upload is aborted and started again', async () => {
+        const methods = []
+        let received = ''
+        const url = await startServer(async (req, res) => {
+          methods.push(req.method)
+          received += await text(req)
+
+          if (req.method === 'POST') {
+            res.writeHead(201, { Location: '/uploads/foo' })
+            res.end()
+          } else if (req.method === 'HEAD') {
+            res.writeHead(200, { 'Upload-Offset': received.length, 'Upload-Length': '11' })
+            res.end()
+          } else if (received.length < 11) {
+            // Never complete this response, so that the client aborts it.
+            res.writeHead(200, { 'Upload-Offset': received.length, 'Content-Length': '10' })
+            res.write('abc')
+          } else {
+            res.writeHead(204, { 'Upload-Offset': received.length })
+            res.end()
+          }
+        })
+
+        const options = {
+          httpStack: new tus.DefaultHttpStack(),
+          endpoint: `${url}/uploads`,
+          chunkSize: 7,
+          retryDelays: [0],
+          onSuccess: waitableFunction('onSuccess'),
+        }
+        const upload = new tus.Upload(Buffer.from('hello world'), options)
+        upload.start()
+
+        // Wait until the client receives the beginning of the response body.
+        while (received.length < 7) await wait(10)
+        await wait(50)
+        upload.abort()
+        upload.start()
+        await options.onSuccess.toBeCalled
+        await wait(50)
+
+        expect(methods).toEqual(['POST', 'PATCH', 'HEAD', 'PATCH'])
+        expect(received).toBe('hello world')
+        expect(options.onSuccess).toHaveBeenCalledTimes(1)
+      }, 2000)
     })
 
     it('should emit progress events when sending a Buffer', async () => {
