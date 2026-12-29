@@ -1230,6 +1230,257 @@ describe('tus', () => {
       expect(result).toBe('timed out')
     })
 
+    for (const moment of ['while', 'after']) {
+      it(`should keep the source when aborted during opening and restarted ${moment} that`, async () => {
+        // If the input can only be read once, it must not be opened again.
+        let finishOpening
+        const openFile = jasmine.createSpy('openFile').and.callFake(async (file, chunkSize) => {
+          await new Promise((resolve) => {
+            finishOpening = resolve
+          })
+          return tus.defaultOptions.fileReader.openFile(file, chunkSize)
+        })
+        const testStack = new TestHttpStack()
+        const options = {
+          httpStack: testStack,
+          fileReader: { openFile },
+          endpoint: 'http://tus.io/files/',
+          onSuccess: waitableFunction('onSuccess'),
+        }
+
+        const upload = new tus.Upload(getBlob('hello world'), options)
+        upload.start()
+        await wait(10)
+        upload.abort()
+        if (moment === 'after') {
+          finishOpening()
+          await wait(10)
+        }
+        upload.start()
+        await wait(10)
+        finishOpening()
+
+        let req = await Promise.race([testStack.nextRequest(), wait(200)])
+        expect(req).not.toBe('timed out')
+        expect(openFile).toHaveBeenCalledTimes(1)
+        expect(req.method).toBe('POST')
+        req.respondWith({ status: 201, responseHeaders: { Location: '/files/foo' } })
+
+        req = await testStack.nextRequest()
+        expect(req.method).toBe('PATCH')
+        req.respondWith({ status: 204, responseHeaders: { 'Upload-Offset': 11 } })
+        await options.onSuccess.toBeCalled
+      })
+    }
+
+    it('should emit one error if opening fails after the upload was restarted', async () => {
+      const onError = jasmine.createSpy('onError')
+      const upload = new tus.Upload(getBlob('hello world'), {
+        httpStack: new TestHttpStack(),
+        fileReader: { openFile: () => wait(20).then(() => Promise.reject(new Error('rejected'))) },
+        endpoint: 'http://tus.io/files/',
+        onError,
+      })
+
+      upload.start()
+      await wait(5)
+      upload.abort()
+      upload.start()
+      await wait(50)
+      expect(onError.calls.allArgs().map(([err]) => err.message)).toEqual(['rejected'])
+    })
+
+    for (const aborted of [false, true]) {
+      it(`should open the source again if opening failed (aborted: ${aborted})`, async () => {
+        const results = [
+          () => {
+            throw new Error('thrown')
+          },
+          () => wait(10).then(() => Promise.reject(new Error('rejected'))),
+          (...args) => tus.defaultOptions.fileReader.openFile(...args),
+        ]
+        const testStack = new TestHttpStack()
+        const onError = jasmine.createSpy('onError')
+        const upload = new tus.Upload(getBlob('hello world'), {
+          httpStack: testStack,
+          fileReader: { openFile: (...args) => results.shift()(...args) },
+          endpoint: 'http://tus.io/files/',
+          onError,
+        })
+
+        for (let i = 0; i < 2; i++) {
+          upload.start()
+          await wait(5)
+          if (aborted) upload.abort()
+          await wait(20)
+        }
+        expect(onError.calls.allArgs().map(([err]) => err.message)).toEqual(
+          aborted ? ['thrown'] : ['thrown', 'rejected'],
+        )
+
+        upload.start()
+        const req = await Promise.race([testStack.nextRequest(), wait(200)])
+        expect(req.method).toBe('POST')
+      })
+    }
+
+    it('should only run once when aborted and restarted right after starting', async () => {
+      const testStack = new TestHttpStack()
+      const options = {
+        httpStack: testStack,
+        endpoint: 'http://tus.io/files/',
+        onSuccess: waitableFunction('onSuccess'),
+      }
+
+      const upload = new tus.Upload(getBlob('hello world'), options)
+      upload.start()
+      upload.abort()
+      upload.start()
+
+      let req = await testStack.nextRequest()
+      expect(req.method).toBe('POST')
+      req.respondWith({ status: 201, responseHeaders: { Location: '/files/foo' } })
+
+      req = await testStack.nextRequest()
+      expect(req.method).toBe('PATCH')
+      expect(req.requestHeaders['Upload-Offset']).toBe('0')
+      req.respondWith({ status: 204, responseHeaders: { 'Upload-Offset': 11 } })
+
+      await options.onSuccess.toBeCalled
+      expect(await Promise.race([testStack.nextRequest(), wait(100)])).toBe('timed out')
+      expect(options.onSuccess).toHaveBeenCalledTimes(1)
+    })
+
+    it('should ignore the error of an aborted request after restarting', async () => {
+      const testStack = new TestHttpStack()
+      const options = {
+        httpStack: testStack,
+        endpoint: 'http://tus.io/files/',
+        retryDelays: null,
+        onError: jasmine.createSpy('onError'),
+      }
+
+      const upload = new tus.Upload(getBlob('hello world'), options)
+      upload.start()
+
+      const aborted = await testStack.nextRequest()
+      expect(aborted.method).toBe('POST')
+      // Real HTTP stacks report the error of an aborted request with a delay.
+      aborted.abort = () => {}
+      upload.abort()
+      upload.start()
+
+      const req = await testStack.nextRequest()
+      expect(req.method).toBe('POST')
+      aborted.responseError(new Error('socket hang up'))
+      await wait(10)
+      expect(options.onError).not.toHaveBeenCalled()
+      upload.abort()
+    })
+
+    it('should keep the upload URL when aborted while the POST response is handled', async () => {
+      const testStack = new TestHttpStack()
+      const options = {
+        httpStack: testStack,
+        endpoint: 'http://tus.io/files/',
+        onAfterResponse(req) {
+          if (req.getMethod() === 'POST') upload.abort()
+        },
+      }
+
+      const upload = new tus.Upload(getBlob('hello world'), options)
+      upload.start()
+
+      let req = await testStack.nextRequest()
+      expect(req.method).toBe('POST')
+      req.respondWith({ status: 201, responseHeaders: { Location: '/files/foo' } })
+      await wait(10)
+
+      upload.start()
+      req = await testStack.nextRequest()
+      expect(req.method).toBe('HEAD')
+      expect(req.url).toBe('http://tus.io/files/foo')
+      upload.abort()
+    })
+
+    // `abort` can be called between any two steps of an upload, so try many moments.
+    for (const { desc, pause, respondWith } of [
+      { desc: 'starting', pause: false },
+      { desc: 'resuming', pause: true },
+      { desc: 'the offset was received', pause: true, respondWith: { status: 200 } },
+      { desc: 'the upload was not found', pause: true, respondWith: { status: 404 } },
+    ]) {
+      it(`should not send requests when aborted shortly after ${desc}`, async () => {
+        const abortAfter = async (microtasks) => {
+          const testStack = new TestHttpStack()
+          const upload = new tus.Upload(getBlob('hello world'), {
+            httpStack: testStack,
+            endpoint: 'http://tus.io/files/',
+          })
+          upload.start()
+
+          if (pause) {
+            const req = await testStack.nextRequest()
+            req.respondWith({ status: 201, responseHeaders: { Location: '/files/foo' } })
+            expect((await testStack.nextRequest()).method).toBe('PATCH')
+            upload.abort()
+            await wait(10)
+            upload.start()
+          }
+          if (respondWith) {
+            const req = await testStack.nextRequest()
+            expect(req.method).toBe('HEAD')
+            const responseHeaders = { 'Upload-Offset': 0, 'Upload-Length': 11 }
+            req.respondWith({ ...respondWith, responseHeaders })
+          }
+
+          for (let i = 0; i < microtasks; i++) await null
+          upload.abort()
+
+          // Ignore requests that were sent before aborting.
+          testStack._pendingRequests.length = 0
+          await wait(20)
+          return testStack._pendingRequests.map((req) => `${req.method} after ${microtasks}`)
+        }
+
+        const runs = Array.from({ length: 31 }, (_, microtasks) => abortAfter(microtasks))
+        expect((await Promise.all(runs)).flat()).toEqual([])
+      })
+    }
+
+    it('should not send a request when aborted in onProgress', async () => {
+      const testStack = new TestHttpStack()
+      const upload = new tus.Upload(getBlob('hello world'), {
+        httpStack: testStack,
+        endpoint: 'http://tus.io/files/',
+        onProgress: () => upload.abort(),
+      })
+      upload.start()
+
+      const req = await testStack.nextRequest()
+      expect(req.method).toBe('POST')
+      req.respondWith({ status: 201, responseHeaders: { Location: '/files/foo' } })
+      expect(await Promise.race([testStack.nextRequest(), wait(50)])).toBe('timed out')
+    })
+
+    it('should not retry when aborted in onShouldRetry', async () => {
+      const testStack = new TestHttpStack()
+      const upload = new tus.Upload(getBlob('hello world'), {
+        httpStack: testStack,
+        endpoint: 'http://tus.io/files/',
+        retryDelays: [0],
+        onShouldRetry() {
+          upload.abort()
+          return true
+        },
+      })
+      upload.start()
+
+      const req = await testStack.nextRequest()
+      req.respondWith({ status: 500 })
+      expect(await Promise.race([testStack.nextRequest(), wait(50)])).toBe('timed out')
+    })
+
     it('should reset the attempt counter if an upload proceeds', async () => {
       const testStack = new TestHttpStack()
       const file = getBlob('hello world')
