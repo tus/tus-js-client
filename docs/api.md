@@ -433,6 +433,32 @@ interface SliceResult {
 }
 ```
 
+If a request fails, the upload keeps its file source open so you can call `start()` again. If you want to abandon a non-parallel upload on the final error, wrap your file reader to keep a reference to the source returned by `openFile`. This example keeps a separate reference for each upload.
+
+```js
+function uploadAndCloseOnError(file, endpoint, reader, reportError) {
+  let source
+  const upload = new tus.Upload(file, {
+    endpoint,
+    fileReader: {
+      async openFile(input, chunkSize) {
+        source = await reader.openFile(input, chunkSize)
+        return source
+      },
+    },
+    onError(error) {
+      // Opening the source itself may have failed.
+      source?.close()
+      reportError(error)
+    },
+  })
+  upload.start()
+  return upload
+}
+```
+
+Do not call `start()` on this instance after closing the source. If you plan to resume after an error, defer `close()` until you decide to abandon the upload. Calling `abort()` does not trigger `onError`.
+
 #### protocol
 
 _Default value:_ `'tus-v1'`
@@ -507,6 +533,23 @@ tus.Upload.terminate(url)
     // An error occurred during the termination
   })
 ```
+
+The static `terminate` method only removes the upload on the server. It does not know which record to remove from the local URL storage, so `findPreviousUploads()` can still return that record.
+
+To discard a single, non-parallel upload selected from `findPreviousUploads()`, remove its record **after** termination succeeds. Use the same storage that returned the record and pass the record's `urlStorageKey` to `removeUpload`.
+
+```js
+async function discardUpload(upload, previousUpload) {
+  if (!previousUpload.uploadUrl) {
+    throw new Error('Expected a single upload URL')
+  }
+
+  await tus.Upload.terminate(previousUpload.uploadUrl, upload.options)
+  await upload.options.urlStorage.removeUpload(previousUpload.urlStorageKey)
+}
+```
+
+To forget the local record without deleting the remote upload, call only `removeUpload`. For an active, non-parallel upload that already has a URL and storage key, `await upload.abort(true)` handles both steps.
 
 ## tus.Upload#findPreviousUploads()
 
