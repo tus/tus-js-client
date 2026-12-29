@@ -620,6 +620,87 @@ describe('tus', () => {
       expect(upload.url).toBe('http://tus.io/files/upload')
     })
 
+    for (const { desc, protocol, length, offset } of [
+      { desc: 'an empty upload', protocol: 'tus-v1', length: 100, offset: 0 },
+      { desc: 'a longer upload', protocol: 'tus-v1', length: 100, offset: 3 },
+      { desc: 'a shorter upload', protocol: 'tus-v1', length: 5, offset: 3 },
+      { desc: 'a completed upload', protocol: 'tus-v1', length: 5, offset: 5 },
+      { desc: 'a longer IETF upload', protocol: 'ietf-draft-05', length: 100, offset: 3 },
+    ]) {
+      it(`should emit an error if the file size does not match when resuming ${desc}`, async () => {
+        const testStack = new TestHttpStack()
+        const options = {
+          httpStack: testStack,
+          protocol,
+          endpoint: 'http://tus.io/uploads',
+          urlStorage: jasmine.createSpyObj('urlStorage', ['addUpload', 'removeUpload']),
+          onSuccess: waitableFunction('onSuccess'),
+          onError: waitableFunction('onError'),
+        }
+
+        const upload = new tus.Upload(getBlob('hello world'), options)
+        upload.resumeFromPreviousUpload({
+          urlStorageKey: 'tus::fingerprint::1337',
+          uploadUrl: 'http://tus.io/files/upload',
+        })
+        upload.start()
+
+        const req = await testStack.nextRequest()
+        expect(req.url).toBe('http://tus.io/files/upload')
+        expect(req.method).toBe('HEAD')
+
+        req.respondWith({
+          status: 204,
+          responseHeaders: {
+            'Upload-Length': length,
+            'Upload-Offset': offset,
+          },
+        })
+
+        // If the upload continues, this resolves with the PATCH request or the success payload.
+        const result = await Promise.race([
+          options.onError.toBeCalled,
+          options.onSuccess.toBeCalled,
+          testStack.nextRequest(),
+        ])
+        expect(result).toEqual(
+          new Error(
+            `tus: cannot resume upload with a length of ${length} bytes on the server using an input with a size of 11 bytes`,
+          ),
+        )
+        expect(options.onSuccess).not.toHaveBeenCalled()
+        // The upload is still valid on the server, so its URL must stay in the storage.
+        expect(options.urlStorage.removeUpload).not.toHaveBeenCalled()
+      })
+    }
+
+    it('should not retry if the file size does not match and there is no error handler', async () => {
+      // Without onError, the error is thrown and ends up as an unhandled rejection.
+      await jasmine.spyOnGlobalErrorsAsync(async (globalError) => {
+        const testStack = new TestHttpStack()
+        const upload = new tus.Upload(getBlob('hello world'), {
+          httpStack: testStack,
+          endpoint: 'http://tus.io/uploads',
+          uploadUrl: 'http://tus.io/files/upload',
+          retryDelays: [0],
+        })
+        upload.start()
+
+        const req = await testStack.nextRequest()
+        expect(req.method).toBe('HEAD')
+        req.respondWith({
+          status: 204,
+          responseHeaders: { 'Upload-Length': 5, 'Upload-Offset': 5 },
+        })
+
+        expect(await Promise.race([testStack.nextRequest(), wait(100)])).toBe('timed out')
+        expect(globalError).toHaveBeenCalledTimes(1)
+        expect(String(globalError.calls.argsFor(0)[0])).toContain(
+          'cannot resume upload with a length of 5 bytes',
+        )
+      })
+    })
+
     it('should resume a previously started upload', async () => {
       const testStack = new TestHttpStack()
       const file = getBlob('hello world')
